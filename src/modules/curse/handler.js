@@ -223,8 +223,13 @@ async function handleStatusCommand(interaction, db) {
     { name: 'Curse', value: curseStatus, inline: true },
     { name: 'Daily Pray', value: prayStatus, inline: true },
   ];
-  if (prayLog) fields.push({ name: 'Last Pray', value: prayLog, inline: true });
-  fields.push({ name: 'Reset In', value: prefixEmoji('hourglass', `\`${resetTime}\``), inline: true });
+  const resetField = { name: 'Reset In', value: prefixEmoji('hourglass', `\`${resetTime}\``), inline: true };
+  if (prayLog) {
+    fields.push({ name: 'Last Pray', value: prayLog, inline: true }, resetField);
+  } else {
+    // Keep every row at 3 columns, otherwise Discord widens the last row and misaligns it.
+    fields.push(resetField, { name: '\u200b', value: '\u200b', inline: true });
+  }
 
   const embed = new EmbedBuilder()
     .setColor(embedColor)
@@ -236,7 +241,7 @@ async function handleStatusCommand(interaction, db) {
     .setFooter({ text: 'Luck shifts Poker hands and Buckshot shots. Resets at midnight WIB.' })
     .setTimestamp();
 
-  await interaction.reply({ embeds: [embed], ephemeral: true });
+  await interaction.reply({ embeds: [embed] });
 }
 
 async function handlePrayCommand(interaction, db) {
@@ -272,8 +277,7 @@ async function handlePrayCommand(interaction, db) {
             `*Come back after midnight.*`
           )
           .addFields(fields)
-      ],
-      ephemeral: true
+      ]
     });
   }
 
@@ -294,8 +298,7 @@ async function handlePrayCommand(interaction, db) {
             { name: 'Solution', value: 'Ask the owner to cleanse you', inline: false }
           )
           .setFooter({ text: 'Your daily pray was not consumed.' })
-      ],
-      ephemeral: true
+      ]
     });
   }
 

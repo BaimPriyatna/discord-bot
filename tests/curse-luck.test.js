@@ -315,6 +315,7 @@ describe('pray log records luck changes only', () => {
     await handleCurse(changed, db);
     expect(fieldNames(changed)).toEqual(['Current Luck', 'Last Pray', 'Next Window']);
     expect(fieldValue(changed, 'Last Pray')).toContain('`-2 luck`');
+    expect(changed.reply.mock.calls[0][0].ephemeral).toBeUndefined();
 
     db.prepare('UPDATE users SET last_pray_delta = NULL WHERE id = ?').run(row.id);
     const unchanged = interactionFor('pray');
@@ -327,15 +328,27 @@ describe('pray log records luck changes only', () => {
 
     const fresh = interactionFor('status');
     await handleCurse(fresh, db);
-    expect(fieldNames(fresh)).toEqual(['Chips', 'Luck', 'Curse', 'Daily Pray', 'Reset In']);
+    expect(fieldNames(fresh)).toEqual(['Chips', 'Luck', 'Curse', 'Daily Pray', 'Reset In', '\u200b']);
+    expect(fresh.reply.mock.calls[0][0].ephemeral).toBeUndefined();
     expect(fieldValue(fresh, 'Daily Pray')).toContain('READY');
 
     db.prepare('UPDATE users SET last_pray_date = ?, last_pray_delta = ? WHERE id = ?')
       .run(Math.floor(Date.now() / 1000), 2, row.id);
     const prayed = interactionFor('status');
     await handleCurse(prayed, db);
-    expect(fieldNames(prayed)).toContain('Last Pray');
+    expect(fieldNames(prayed)).toEqual(['Chips', 'Luck', 'Curse', 'Daily Pray', 'Last Pray', 'Reset In']);
+    expect(prayed.reply.mock.calls[0][0].ephemeral).toBeUndefined();
     expect(fieldValue(prayed, 'Last Pray')).toContain('`+2 luck`');
     expect(fieldValue(prayed, 'Daily Pray')).toContain('WAITING');
+  });
+
+  it('/pray while cursed is public and does not consume the daily pray', async () => {
+    getOrCreateUser(db, guild, user, 1000);
+    applyCurse(db, user);
+
+    const blocked = interactionFor('pray');
+    await handleCurse(blocked, db);
+    expect(blocked.reply.mock.calls[0][0].ephemeral).toBeUndefined();
+    expect(getUserData(db, guild, user).last_pray_date).toBeNull();
   });
 });
