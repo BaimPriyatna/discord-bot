@@ -1,6 +1,7 @@
 import { SlashCommandBuilder, EmbedBuilder } from 'discord.js';
 import { buildRoastMessage, OWNER_ID, LOVERS_ID } from './roasts.js';
 import { isCursed, applyCurse } from '../curse/database.js';
+import { getEmoji } from '../../shared/emojis.js';
 
 export const commands = [
   new SlashCommandBuilder()
@@ -32,15 +33,23 @@ export async function handleCommand(interaction, db) {
 
     await interaction.reply({ content });
 
+    const karmaEmoji = getEmoji('karma_struck') || getEmoji('curse_cast');
+    const curseEmoji = getEmoji('curse_cast');
+    const luckEmoji = getEmoji('luck_m3');
+    const header = karmaEmoji ? `### ${karmaEmoji} Karma Has Struck!` : '### Karma Has Struck!';
+
     await interaction.followUp({
       embeds: [
         new EmbedBuilder()
-          .setColor(0x000000)
-          .setTitle('⚡ Karma Has Struck!')
-          .setDescription(`You made the mistake of messing with someone you shouldn't have.\n\n${caller} has been cursed!`)
+          .setColor(0x1A0028)
+          .setDescription(
+            `${header}\n` +
+            `You made the mistake of messing with someone you shouldn't have.\n\n` +
+            `${caller} has been cursed!`
+          )
           .addFields(
-            { name: 'Curse Status', value: '`ACTIVE`', inline: true },
-            { name: 'Luck', value: '`-3`', inline: true }
+            { name: 'Curse', value: `${curseEmoji ? `${curseEmoji} ` : ''}\`ACTIVE\``, inline: true },
+            { name: 'Luck', value: `${luckEmoji ? `${luckEmoji} ` : ''}\`-3\` (Locked)`, inline: true }
           )
           .setFooter({ text: 'Your luck has been sealed. No amount of prayer can save you now.' })
       ]

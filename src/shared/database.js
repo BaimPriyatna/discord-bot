@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS users (
   is_cursed INTEGER NOT NULL DEFAULT 0,
   last_daily_claim_at INTEGER,
   last_pray_date INTEGER,
+  last_pray_delta INTEGER,
   created_at INTEGER NOT NULL,
   UNIQUE(guild_id, discord_user_id)
 );
@@ -173,6 +174,11 @@ export function openDatabase(dbPath = 'data/bot.db') {
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
   db.exec(SCHEMA_SQL);
+  // Ensure last_pray_delta exists on pre-existing databases.
+  const userCols = db.prepare('PRAGMA table_info(users)').all();
+  if (!userCols.some(c => c.name === 'last_pray_delta')) {
+    db.exec('ALTER TABLE users ADD COLUMN last_pray_delta INTEGER;');
+  }
   return db;
 }
 

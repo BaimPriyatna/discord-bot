@@ -50,7 +50,7 @@ export function isCursed(db, discordUserId) {
  */
 export function getUserData(db, guildId, discordUserId) {
   return db.prepare(`
-    SELECT id, discord_user_id, balance, luck, is_cursed, last_pray_date, last_daily_claim_at
+    SELECT id, discord_user_id, balance, luck, is_cursed, last_pray_date, last_pray_delta, last_daily_claim_at
     FROM users
     WHERE guild_id = ? AND discord_user_id = ?
   `).get(guildId, discordUserId);
@@ -100,9 +100,10 @@ export function updateLuckViaPray(db, userId, newLuck) {
     }
 
     const clampedLuck = Math.max(-3, Math.min(3, newLuck));
+    const delta = clampedLuck - user.luck;
 
-    db.prepare('UPDATE users SET luck = ?, last_pray_date = ? WHERE id = ?')
-      .run(clampedLuck, now, userId);
+    db.prepare('UPDATE users SET luck = ?, last_pray_date = ?, last_pray_delta = ? WHERE id = ?')
+      .run(clampedLuck, now, delta, userId);
 
     return clampedLuck;
   });

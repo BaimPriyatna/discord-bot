@@ -1,5 +1,6 @@
 import { SlashCommandBuilder, EmbedBuilder } from 'discord.js';
 import { OWNER_ID } from '../roast/roasts.js';
+import { getEmoji } from '../../shared/emojis.js';
 import {
   getUserData,
   applyCurse,
@@ -11,6 +12,16 @@ import {
   rollLuck,
 } from './database.js';
 import { scheduleDailyLuckReset } from './scheduler.js';
+
+function headerLine(emojiName, title) {
+  const emoji = getEmoji(emojiName);
+  return emoji ? `### ${emoji} ${title}` : `### ${title}`;
+}
+
+function prefixEmoji(name, text) {
+  const emoji = getEmoji(name);
+  return emoji ? `${emoji} ${text}` : text;
+}
 
 export const commands = [
   new SlashCommandBuilder()
@@ -35,7 +46,7 @@ export const commands = [
 
 export async function handleCommand(interaction, db) {
   const { commandName } = interaction;
-  
+
   if (commandName === 'curse') {
     await handleCurseCommand(interaction, db);
   } else if (commandName === 'clean') {
@@ -48,239 +59,314 @@ export async function handleCommand(interaction, db) {
 }
 
 async function handleCurseCommand(interaction, db) {
-  // Owner permission check
   if (interaction.user.id !== OWNER_ID) {
     return await interaction.reply({
       embeds: [
         new EmbedBuilder()
-          .setColor(0xFF0000)
-          .setTitle('🔒 Access Denied')
-          .setDescription('Only the bot owner can use this command.')
+          .setColor(0x37474F)
+          .setDescription('### Access Denied\nOnly the bot owner can use this command.')
       ],
       ephemeral: true
     });
   }
-  
+
   const target = interaction.options.getUser('user', true);
   const userData = getUserData(db, interaction.guildId, target.id);
-  
+
   if (!userData) {
     return await interaction.reply({
       content: `${target} is not registered in the system yet.`,
       ephemeral: true
     });
   }
-  
-  // Check if already cursed
+
   if (userData.is_cursed) {
     return await interaction.reply({
       embeds: [
         new EmbedBuilder()
-          .setColor(0x000000)
-          .setTitle('☠️ Already Cursed!')
-          .setDescription(`${target} is already cursed.`)
+          .setColor(0x1A0028)
+          .setDescription(
+            `${headerLine('curse_exists', 'Already Condemned')}\n` +
+            `${target} already walks under the shadow of a curse.\n` +
+            `*No need to strike twice — the darkness is already there.*`
+          )
       ],
       ephemeral: true
     });
   }
-  
-  // Apply curse
+
   applyCurse(db, target.id);
-  
+
   await interaction.reply({
     embeds: [
       new EmbedBuilder()
-        .setColor(0x000000)
-        .setTitle('☠️ You\'ve Been Cursed!')
-        .setDescription(`${target} has been cursed.`)
-        .addFields(
-          { name: 'Curse Status', value: '`ACTIVE`', inline: true },
-          { name: 'Luck', value: '`-3`', inline: true }
+        .setColor(0x1A0028)
+        .setDescription(
+          `${headerLine('curse_cast', 'A Curse Has Been Cast')}\n` +
+          `> *The void whispers your name...*\n\n` +
+          `${target} has been bound by a curse. Their luck is shattered, their fate sealed.`
         )
-        .setFooter({ text: 'Their luck is locked at -3 in every server until the curse is cleansed.' })
+        .addFields(
+          { name: 'Curse', value: `${prefixEmoji('curse_cast', '`ACTIVE`')}`, inline: true },
+          { name: 'Luck', value: `${getLuckEmoji(-3) ? `${getLuckEmoji(-3)} ` : ''}\`-3\` (Locked)`, inline: true },
+          { name: 'Scope', value: 'All servers, all games', inline: true }
+        )
+        .setFooter({ text: 'The curse follows them everywhere — until cleansed by the owner.' })
+        .setTimestamp()
     ]
   });
 }
 
 async function handleCleanCommand(interaction, db) {
-  // Owner permission check
   if (interaction.user.id !== OWNER_ID) {
     return await interaction.reply({
       embeds: [
         new EmbedBuilder()
-          .setColor(0xFF0000)
-          .setTitle('🔒 Access Denied')
-          .setDescription('Only the bot owner can use this command.')
+          .setColor(0x37474F)
+          .setDescription('### Access Denied\nOnly the bot owner can use this command.')
       ],
       ephemeral: true
     });
   }
-  
+
   const target = interaction.options.getUser('user', true);
   const userData = getUserData(db, interaction.guildId, target.id);
-  
+
   if (!userData) {
     return await interaction.reply({
       content: `${target} is not registered in the system yet.`,
       ephemeral: true
     });
   }
-  
-  // Check if not cursed
+
   if (!userData.is_cursed) {
     return await interaction.reply({
       embeds: [
         new EmbedBuilder()
-          .setColor(0xFFFFFF)
-          .setTitle('✨ Nothing to Clean')
-          .setDescription(`${target} is not cursed.`)
+          .setColor(0x1B5E20)
+          .setDescription(
+            `${headerLine('clean_free', 'No Curse Found')}\n` +
+            `${target} carries no curse — their soul is already free.`
+          )
       ],
       ephemeral: true
     });
   }
-  
-  // Remove curse
+
   removeCurse(db, target.id);
-  
+
   await interaction.reply({
     embeds: [
       new EmbedBuilder()
         .setColor(0xFFD700)
-        .setTitle('✨ Curse Cleansed!')
-        .setDescription(`The curse surrounding ${target} has been lifted.`)
-        .addFields(
-          { name: 'Curse Status', value: '`CLEARED`', inline: true },
-          { name: 'Current Luck', value: '`-3`', inline: true }
+        .setDescription(
+          `${headerLine('clean_done', 'The Curse Is Broken')}\n` +
+          `> *The shadows recede. The air grows lighter.*\n\n` +
+          `The curse binding ${target} has been shattered. They walk free once more.`
         )
-        .setFooter({ text: 'Use /pray to reroll your luck.' })
+        .addFields(
+          { name: 'Curse', value: `${prefixEmoji('clean_done', '`CLEARED`')}`, inline: true },
+          { name: 'Luck', value: '`-3` rerolls at midnight', inline: true },
+          { name: 'Tip', value: 'Use `/pray` to reroll now', inline: true }
+        )
+        .setFooter({ text: 'May fortune smile upon them again.' })
+        .setTimestamp()
     ]
   });
 }
 
 async function handleStatusCommand(interaction, db) {
   const userData = getUserData(db, interaction.guildId, interaction.user.id);
-  
+
   if (!userData) {
     return await interaction.reply({
       content: 'You are not registered in the system yet. Try playing a game first!',
       ephemeral: true
     });
   }
-  
-  const curseStatus = userData.is_cursed ? '`ACTIVE`' : '`NONE`';
+
+  const curseStatus = userData.is_cursed
+    ? prefixEmoji('curse_cast', '`CURSED`')
+    : prefixEmoji('clean_free', '`CLEAN`');
   const luckClassification = getLuckClassification(userData.luck);
+  const luckEmoji = getLuckEmoji(userData.luck);
+  const luckFlavour = LUCK_FLAVOUR[userData.luck] ?? '';
   const prayAvailable = canPrayToday(userData.last_pray_date);
-  const prayStatus = prayAvailable ? '✅ Available' : '⏳ Used Today';
+  const prayStatus = prayAvailable ? 'Available' : prefixEmoji('pray_wait', 'Used Today');
   const resetTime = getTimeUntilMidnightWIB();
-  
+
+  const embedColor = userData.is_cursed ? 0x1A0028
+    : userData.luck >= 2 ? 0x00C853
+    : userData.luck >= 1 ? 0x76FF03
+    : userData.luck === 0 ? 0xFDD835
+    : userData.luck === -1 ? 0xFF7043
+    : userData.luck === -2 ? 0xE53935
+    : 0x1A0028;
+
   const embed = new EmbedBuilder()
-    .setColor(userData.is_cursed ? 0x000000 : 0x00FF00)
-    .setTitle('📊 PLAYER STATUS')
-    .setDescription(`Player: ${interaction.user}`)
+    .setColor(embedColor)
+    .setDescription(
+      `${luckEmoji ? `### ${luckEmoji} Player Status` : '### Player Status'}\n` +
+      `**${interaction.user}**\n*${luckFlavour}*`
+    )
     .addFields(
-      { name: 'Chips', value: `💰 ${userData.balance.toLocaleString()}`, inline: true },
-      { name: 'Luck', value: `${getLuckEmoji(userData.luck)} ${userData.luck}`, inline: true },
-      { name: 'Classification', value: `\`${luckClassification}\``, inline: true },
+      { name: 'Chips', value: prefixEmoji('chip', `\`${userData.balance.toLocaleString()}\``), inline: true },
+      { name: 'Luck', value: `${luckEmoji ? `${luckEmoji} ` : ''}\`${userData.luck}\` ${luckClassification}`, inline: true },
       { name: 'Curse', value: curseStatus, inline: true },
       { name: 'Daily Pray', value: prayStatus, inline: true },
-      { name: 'Reset In', value: `🕐 ${resetTime}`, inline: true }
+      { name: 'Reset In', value: prefixEmoji('hourglass', `\`${resetTime}\``), inline: true },
     )
-    .setFooter({ text: 'Luck affects your gameplay in Poker and Buckshot' })
+    .setFooter({ text: 'Luck affects Poker odds and Buckshot outcomes.' })
     .setTimestamp();
-  
+
   await interaction.reply({ embeds: [embed], ephemeral: true });
 }
 
 async function handlePrayCommand(interaction, db) {
   const userData = getUserData(db, interaction.guildId, interaction.user.id);
-  
+
   if (!userData) {
     return await interaction.reply({
       content: 'You are not registered in the system yet. Try playing a game first!',
       ephemeral: true
     });
   }
-  
-  // Check if already prayed today
+
   if (!canPrayToday(userData.last_pray_date)) {
     const resetTime = getTimeUntilMidnightWIB();
+    const luckEmoji = getLuckEmoji(userData.luck);
+    const luckClassification = getLuckClassification(userData.luck);
+
+    let lastPrayText;
+    const delta = userData.last_pray_delta;
+    if (typeof delta === 'number') {
+      if (delta > 0) {
+        lastPrayText = prefixEmoji('pray_miracle', `\`+${delta}\` (Up)`);
+      } else if (delta < 0) {
+        lastPrayText = prefixEmoji('pray_forsaken', `\`${delta}\` (Down)`);
+      } else {
+        lastPrayText = prefixEmoji('pray_wait', '`0` (Unchanged)');
+      }
+    } else {
+      lastPrayText = prefixEmoji('pray_wait', '`Prayed today`');
+    }
+
     return await interaction.reply({
       embeds: [
         new EmbedBuilder()
-          .setColor(0xFFA500)
-          .setTitle('⏳ You\'ve Already Prayed Today')
-          .setDescription('You can only pray once per day.')
-          .addFields({ name: 'Next Reset', value: `🕐 ${resetTime}` })
+          .setColor(0xFF8F00)
+          .setDescription(
+            `${headerLine('pray_wait', 'Your Prayers Are Spent')}\n` +
+            `The heavens have heard you once today — they will not listen again so soon.\n\n` +
+            `*Come back after midnight.*`
+          )
+          .addFields(
+            { name: 'Current Luck', value: `${luckEmoji ? `${luckEmoji} ` : ''}\`${userData.luck}\` ${luckClassification}`, inline: true },
+            { name: 'Last Pray', value: lastPrayText, inline: true },
+            { name: 'Next Window', value: prefixEmoji('hourglass', `\`${resetTime}\``), inline: true }
+          )
       ],
       ephemeral: true
     });
   }
-  
-  // If cursed, prayer doesn't help but doesn't consume daily use
+
+  // If cursed, prayer doesn't help and does not consume daily pray
   if (userData.is_cursed) {
     return await interaction.reply({
       embeds: [
         new EmbedBuilder()
-          .setColor(0x000000)
-          .setTitle('☠️ Your Prayer Has Been Rejected')
-          .setDescription('You may pray all you want, but a curse cannot be overcome by prayer.')
-          .addFields(
-            { name: 'Curse Status', value: '`ACTIVE`', inline: true },
-            { name: 'Luck', value: '`-3`', inline: true }
+          .setColor(0x1A0028)
+          .setDescription(
+            `${headerLine('pray_blocked', 'Your Prayer Dissolves Into Nothing')}\n` +
+            `> *The curse swallows your words before they can reach the sky.*\n\n` +
+            `No prayer can pierce the veil of this curse. Only the one who cast it can break it.`
           )
-          .setFooter({ text: 'Ask the owner to cleanse your curse.' })
+          .addFields(
+            { name: 'Curse', value: prefixEmoji('curse_cast', '`ACTIVE`'), inline: true },
+            { name: 'Luck', value: `${getLuckEmoji(-3) ? `${getLuckEmoji(-3)} ` : ''}\`-3\` (Locked)`, inline: true },
+            { name: 'Solution', value: 'Ask the owner to cleanse you', inline: false }
+          )
+          .setFooter({ text: 'Your daily pray was not consumed.' })
       ],
       ephemeral: true
     });
   }
-  
+
   const previousLuck = userData.luck;
-  
   const newLuck = rollLuck();
-  
-  // Update luck via pray
   const actualLuck = updateLuckViaPray(db, userData.id, newLuck);
-  
-  // Determine result type
-  let title, description, color;
-  
+
+  let header, description, color;
+
   if (actualLuck > previousLuck) {
-    title = '☀️ A Blessing Has Arrived!';
-    description = 'Your prayer has been answered.';
-    color = 0x00FF00;
+    const gain = actualLuck - previousLuck;
+    if (gain >= 3) {
+      header = headerLine('pray_miracle', 'Miracle Blessing!');
+      description = '*The heavens have answered with overwhelming grace.*\nYour luck has surged dramatically!';
+      color = 0xFFD700;
+    } else {
+      header = headerLine('pray_miracle', 'Fortune Smiles Upon You');
+      description = '*A warm light descends. The odds shift in your favor.*\nYour prayer has been answered.';
+      color = 0x00C853;
+    }
   } else if (actualLuck < previousLuck) {
-    title = '🌑 Your Prayer Wasn\'t Enough';
-    description = 'Fortune has turned its back on you.';
-    color = 0xFF0000;
+    const loss = previousLuck - actualLuck;
+    if (loss >= 3) {
+      header = headerLine('pray_forsaken', 'Forsaken');
+      description = '*The void laughs. Your prayer only made things worse.*\nSome offerings are best left unmade.';
+      color = 0x1A0028;
+    } else {
+      header = headerLine('pray_forsaken', 'Fortune Turns Away');
+      description = '*The winds of fate shift against you.*\nYour offering was not enough this time.';
+      color = 0xE53935;
+    }
   } else {
-    title = '⚖️ Fortune Remains Unchanged';
-    description = 'Your luck stays the same.';
-    color = 0xFFFF00;
+    header = '### The Scales Are Balanced';
+    description = '*You prayed. The heavens shrugged.*\nYour luck remains unchanged — the universe is indifferent today.';
+    color = 0xFDD835;
   }
-  
+
   await interaction.reply({
     embeds: [
       new EmbedBuilder()
         .setColor(color)
-        .setTitle(title)
-        .setDescription(description)
+        .setDescription(`${header}\n${description}`)
         .addFields(
-          { name: 'Previous Luck', value: `${getLuckEmoji(previousLuck)} ${previousLuck}`, inline: true },
-          { name: 'New Luck', value: `${getLuckEmoji(actualLuck)} ${actualLuck}`, inline: true }
+          { name: 'Before', value: `${getLuckEmoji(previousLuck) ? `${getLuckEmoji(previousLuck)} ` : ''}\`${previousLuck}\` ${getLuckClassification(previousLuck)}`, inline: true },
+          { name: 'After', value: `${getLuckEmoji(actualLuck) ? `${getLuckEmoji(actualLuck)} ` : ''}\`${actualLuck}\` ${getLuckClassification(actualLuck)}`, inline: true }
         )
-        .setFooter({ text: 'Your new luck will remain until the next daily reset.' })
+        .setFooter({ text: 'Your luck resets at midnight WIB. Use /status to check anytime.' })
+        .setTimestamp()
     ]
   });
 }
 
+// 7-tier luck emoji: each tier uses a custom Discord emoji from data/emojis.json
+const LUCK_EMOJI_KEY = {
+  3:  'luck_p3',
+  2:  'luck_p2',
+  1:  'luck_p1',
+  0:  'luck_zero',
+  [-1]: 'luck_m1',
+  [-2]: 'luck_m2',
+  [-3]: 'luck_m3',
+};
+
 function getLuckEmoji(luck) {
-  if (luck >= 2) return '🍀';
-  if (luck >= 1) return '😊';
-  if (luck === 0) return '😐';
-  if (luck >= -1) return '😟';
-  if (luck >= -2) return '😢';
-  return '☠️';
+  const key = LUCK_EMOJI_KEY[luck];
+  return key ? getEmoji(key) : '';
 }
+
+// Flavour text per tier shown in /status
+const LUCK_FLAVOUR = {
+  3:  'The universe bends in your favor.',
+  2:  'Fortune smiles upon you.',
+  1:  'The odds lean your way.',
+  0:  'Neither wind nor tide.',
+  [-1]: "Murphy's Law is watching you.",
+  [-2]: 'The stars are not aligned for you.',
+  [-3]: 'A dark force grips your fate.',
+};
 
 export async function handleComponent() {
   return false;

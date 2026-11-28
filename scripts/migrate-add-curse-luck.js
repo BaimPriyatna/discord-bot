@@ -25,6 +25,11 @@ try {
     console.log('[migrate] ✓ Added last_pray_date column');
   }
 
+  if (!hasColumn('last_pray_delta')) {
+    db.exec('ALTER TABLE users ADD COLUMN last_pray_delta INTEGER;');
+    console.log('[migrate] ✓ Added last_pray_delta column');
+  }
+
   // Curses used to be per guild: promote every existing one to a global curse.
   const now = Math.floor(Date.now() / 1000);
   db.transaction(() => {
