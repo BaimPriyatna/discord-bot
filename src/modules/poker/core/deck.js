@@ -34,58 +34,41 @@ export function newDeck() {
   return shuffle(buildDeck());
 }
 
+const LUCK_SWAP_PERCENT_PER_POINT = 10;
+const LUCK_SWAP_WINDOW = 20;
+
 /**
- * Apply luck modifier to deck for a specific player
- * Positive luck increases chance of better cards in player's hole cards
- * Negative luck increases chance of worse cards
- * @param {string[]} deck - Shuffled deck
+ * Nudge one player's hole cards toward better (luck > 0) or worse (luck < 0) cards.
+ * Swaps only with undealt cards (index >= playerCount * 2), so other players' hole
+ * cards are never touched and the deck stays a valid permutation.
+ * @param {string[]} deck - Shuffled deck; hole cards are dealt from the front, 2 per player
  * @param {number} playerIndex - Index of player in seat order (0-based)
  * @param {number} luck - Player's luck (-3 to 3)
- * @returns {string[]} - Modified deck
+ * @param {number} playerCount - Number of players dealt in this hand
+ * @returns {string[]} - Modified copy of the deck
  */
-export function applyLuckToDeck(deck, playerIndex, luck) {
-  if (luck === 0 || !deck || deck.length < 2) return deck;
-  
+export function applyLuckToDeck(deck, playerIndex, luck, playerCount) {
+  const dealtCount = playerCount * 2;
+  if (luck === 0 || !deck || deck.length <= dealtCount) return deck;
+
   const deckCopy = [...deck];
-  
-  // Player gets cards at indices: playerIndex*2 and playerIndex*2+1
-  const card1Idx = playerIndex * 2;
-  const card2Idx = playerIndex * 2 + 1;
-  
-  if (card2Idx >= deckCopy.length) return deckCopy;
-  
-  // Luck modifier: each point of luck gives ~10% chance to swap with better/worse card
-  const swapChance = Math.abs(luck) * 0.1;
-  
-  for (const cardIdx of [card1Idx, card2Idx]) {
-    if (Math.random() > swapChance) continue;
-    
-    const currentCard = deckCopy[cardIdx];
-    const currentValue = CARD_VALUES[currentCard[0]];
-    
-    // Find cards to potentially swap with (from remaining deck)
-    const availableSwaps = [];
-    for (let i = card2Idx + 1; i < deckCopy.length && i < card2Idx + 20; i++) {
-      const potentialCard = deckCopy[i];
-      const potentialValue = CARD_VALUES[potentialCard[0]];
-      
-      if (luck > 0 && potentialValue > currentValue) {
-        // Positive luck: prefer higher cards
-        availableSwaps.push(i);
-      } else if (luck < 0 && potentialValue < currentValue) {
-        // Negative luck: prefer lower cards
-        availableSwaps.push(i);
-      }
+  const swapPercent = Math.abs(luck) * LUCK_SWAP_PERCENT_PER_POINT;
+  const windowEnd = Math.min(deckCopy.length, dealtCount + LUCK_SWAP_WINDOW);
+
+  for (const cardIdx of [playerIndex * 2, playerIndex * 2 + 1]) {
+    if (randomInt(100) >= swapPercent) continue;
+
+    const currentValue = CARD_VALUES[deckCopy[cardIdx][0]];
+    const candidates = [];
+    for (let i = dealtCount; i < windowEnd; i++) {
+      const value = CARD_VALUES[deckCopy[i][0]];
+      if (luck > 0 ? value > currentValue : value < currentValue) candidates.push(i);
     }
-    
-    // Perform swap if we found suitable cards
-    if (availableSwaps.length > 0) {
-      const swapIdx = availableSwaps[randomInt(0, availableSwaps.length)];
-      const tmp = deckCopy[cardIdx];
-      deckCopy[cardIdx] = deckCopy[swapIdx];
-      deckCopy[swapIdx] = tmp;
-    }
+    if (candidates.length === 0) continue;
+
+    const swapIdx = candidates[randomInt(candidates.length)];
+    [deckCopy[cardIdx], deckCopy[swapIdx]] = [deckCopy[swapIdx], deckCopy[cardIdx]];
   }
-  
+
   return deckCopy;
 }

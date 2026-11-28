@@ -1,25 +1,44 @@
+import { randomInt } from 'node:crypto';
 import { runImmediate, nowUnix } from '../../shared/database.js';
 
+const WIB_OFFSET_SEC = 7 * 60 * 60;
+const DAY_SEC = 24 * 60 * 60;
+
 /**
- * Apply curse to a user: set is_cursed to 1 and lock luck at -3
+ * Curse a Discord user in every guild: record it globally, lock luck at -3 on
+ * all existing accounts. New accounts inherit the curse in ensureUserAccountInTx.
  * @param {import('better-sqlite3').Database} db
- * @param {string} userId - Internal user ID
+ * @param {string} discordUserId
  */
-export function applyCurse(db, userId) {
+export function applyCurse(db, discordUserId) {
   runImmediate(db, () => {
-    db.prepare('UPDATE users SET is_cursed = 1, luck = -3 WHERE id = ?').run(userId);
+    db.prepare('INSERT OR IGNORE INTO global_curses (discord_user_id, cursed_at) VALUES (?, ?)')
+      .run(discordUserId, nowUnix());
+    db.prepare('UPDATE users SET is_cursed = 1, luck = -3 WHERE discord_user_id = ?').run(discordUserId);
   });
 }
 
 /**
- * Remove curse from a user: set is_cursed to 0, but do NOT change luck
+ * Lift the curse everywhere. Luck is NOT changed; it stays -3 until the next
+ * daily reset or a successful /pray.
  * @param {import('better-sqlite3').Database} db
- * @param {string} userId - Internal user ID
+ * @param {string} discordUserId
  */
-export function removeCurse(db, userId) {
+export function removeCurse(db, discordUserId) {
   runImmediate(db, () => {
-    db.prepare('UPDATE users SET is_cursed = 0 WHERE id = ?').run(userId);
+    db.prepare('DELETE FROM global_curses WHERE discord_user_id = ?').run(discordUserId);
+    db.prepare('UPDATE users SET is_cursed = 0 WHERE discord_user_id = ?').run(discordUserId);
   });
+}
+
+/**
+ * Works for users who have no account in any guild yet.
+ * @param {import('better-sqlite3').Database} db
+ * @param {string} discordUserId
+ * @returns {boolean}
+ */
+export function isCursed(db, discordUserId) {
+  return Boolean(db.prepare('SELECT 1 FROM global_curses WHERE discord_user_id = ?').get(discordUserId));
 }
 
 /**
@@ -37,23 +56,26 @@ export function getUserData(db, guildId, discordUserId) {
   `).get(guildId, discordUserId);
 }
 
+/** @returns {number} Integer in [-3, 3], uniformly distributed. */
+export function rollLuck() {
+  return randomInt(-3, 4);
+}
+
+// WIB is UTC+7 all year (no DST), so day boundaries are plain integer math and
+// do not depend on the server's timezone.
+function wibDayIndex(unixSec) {
+  return Math.floor((unixSec + WIB_OFFSET_SEC) / DAY_SEC);
+}
+
 /**
- * Check if user can pray today (WIB timezone)
+ * Check if user can pray today (WIB calendar day)
  * @param {number|null} lastPrayDate - Unix timestamp
+ * @param {number} [now] - Unix timestamp
  * @returns {boolean}
  */
-export function canPrayToday(lastPrayDate) {
+export function canPrayToday(lastPrayDate, now = nowUnix()) {
   if (!lastPrayDate) return true;
-  
-  const now = new Date();
-  const lastPray = new Date(lastPrayDate * 1000);
-  
-  // Convert to WIB (UTC+7)
-  const nowWIB = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Jakarta' }));
-  const lastPrayWIB = new Date(lastPray.toLocaleString('en-US', { timeZone: 'Asia/Jakarta' }));
-  
-  // Check if same WIB calendar day
-  return nowWIB.toDateString() !== lastPrayWIB.toDateString();
+  return wibDayIndex(lastPrayDate) !== wibDayIndex(now);
 }
 
 /**
@@ -65,45 +87,38 @@ export function canPrayToday(lastPrayDate) {
  */
 export function updateLuckViaPray(db, userId, newLuck) {
   const now = nowUnix();
-  
+
   return runImmediate(db, () => {
     const user = db.prepare('SELECT is_cursed, luck FROM users WHERE id = ?').get(userId);
-    
+
     if (!user) return -3;
-    
+
     // If cursed, always force luck to -3
     if (user.is_cursed) {
       db.prepare('UPDATE users SET last_pray_date = ? WHERE id = ?').run(now, userId);
       return -3;
     }
-    
-    // Clamp luck between -3 and 3
+
     const clampedLuck = Math.max(-3, Math.min(3, newLuck));
-    
+
     db.prepare('UPDATE users SET luck = ?, last_pray_date = ? WHERE id = ?')
       .run(clampedLuck, now, userId);
-    
+
     return clampedLuck;
   });
 }
 
 /**
- * Randomize luck for all non-cursed users (daily reset)
+ * Randomize luck for all non-cursed users (daily reset); cursed users stay at -3
  * @param {import('better-sqlite3').Database} db
  */
 export function randomizeLuckForAllUsers(db) {
   runImmediate(db, () => {
     const users = db.prepare('SELECT id, is_cursed FROM users').all();
-    
+    const setLuck = db.prepare('UPDATE users SET luck = ? WHERE id = ?');
+
     for (const user of users) {
-      if (user.is_cursed) {
-        // Cursed users stay at -3
-        db.prepare('UPDATE users SET luck = -3 WHERE id = ?').run(user.id);
-      } else {
-        // Random luck from -3 to 3
-        const randomLuck = Math.floor(Math.random() * 7) - 3;
-        db.prepare('UPDATE users SET luck = ? WHERE id = ?').run(randomLuck, user.id);
-      }
+      setLuck.run(user.is_cursed ? -3 : rollLuck(), user.id);
     }
   });
 }
@@ -127,46 +142,24 @@ export function getLuckClassification(luck) {
 }
 
 /**
- * Get next midnight WIB timestamp
- * @returns {number} - Unix timestamp
+ * Next midnight WIB (00:00 UTC+7) as a Unix timestamp
+ * @param {number} [now] - Unix timestamp
+ * @returns {number}
  */
-export function getNextMidnightWIB() {
-  const now = new Date();
-  const nowWIB = new Date(now.toLocaleString('en-US', { timeZone: 'Asia/Jakarta' }));
-  
-  const nextMidnight = new Date(nowWIB);
-  nextMidnight.setHours(24, 0, 0, 0);
-  
-  return Math.floor(nextMidnight.getTime() / 1000);
+export function getNextMidnightWIB(now = nowUnix()) {
+  return (wibDayIndex(now) + 1) * DAY_SEC - WIB_OFFSET_SEC;
 }
 
 /**
- * Calculate time until next midnight WIB
- * @returns {string} - Formatted time string
+ * Time until next midnight WIB, formatted like "5h 12m"
+ * @param {number} [now] - Unix timestamp
+ * @returns {string}
  */
-export function getTimeUntilMidnightWIB() {
-  const now = Date.now();
-  const nextMidnight = getNextMidnightWIB() * 1000;
-  const diff = nextMidnight - now;
-  
-  const hours = Math.floor(diff / (1000 * 60 * 60));
-  const minutes = Math.floor((diff % (1000 * 60 * 60)) / (1000 * 60));
-  
+export function getTimeUntilMidnightWIB(now = nowUnix()) {
+  const diff = getNextMidnightWIB(now) - now;
+
+  const hours = Math.floor(diff / 3600);
+  const minutes = Math.floor((diff % 3600) / 60);
+
   return `${hours}h ${minutes}m`;
-}
-
-/**
- * Apply luck modifier to RNG
- * Luck affects probability by approximately 5% per point
- * @param {number} luck - Luck value (-3 to 3)
- * @param {number} baseChance - Base probability (0 to 1)
- * @returns {number} - Modified probability (0 to 1)
- */
-export function applyLuckModifier(luck, baseChance) {
-  // Each point of luck adds/subtracts ~5% (0.05)
-  const modifier = luck * 0.05;
-  const modifiedChance = baseChance + modifier;
-  
-  // Clamp between 0.05 and 0.95 to avoid guarantees
-  return Math.max(0.05, Math.min(0.95, modifiedChance));
 }

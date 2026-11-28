@@ -148,6 +148,7 @@ function _applyItemEffect(state, actorKey, oppKey, itemId, { coinFlip = null, st
   switch (itemId) {
     case ITEM.GLASS: {
       const shell = state.shells[state.shellIndex];
+      (state.revealedShells ??= []).push(state.shellIndex);
       if (actorKey === 'p2' && state.isAi) state.dealerKnownShell = shell;
       return {
         privateReveal: { kind: 'glass', shell },
@@ -160,6 +161,7 @@ function _applyItemEffect(state, actorKey, oppKey, itemId, { coinFlip = null, st
       const offset = remaining <= 1 ? 1 : randomInt(1, remaining + 1);
       const targetIdx = state.shellIndex + offset - 1;
       const shell = state.shells[targetIdx];
+      (state.revealedShells ??= []).push(targetIdx);
       if (actorKey === 'p2' && state.isAi) {
         state.dealerKnownFuture = { index: targetIdx, shell };
       }

@@ -175,6 +175,20 @@ export const OWNERS_LOVER = [
 // CURSED_ROASTS: Reserved for future feature with explicit opt-in
 // Contains more aggressive roasts with profanity
 // Not currently implemented - requires user consent mechanism
+// Sweet words: used when the owner "roasts" their own lover. Placeholders: {target}, {owner}.
+export const OWNER_TO_LOVER = [
+  "{target}, you make every ordinary day feel like a good one. Thank you for being you. — {owner}",
+  "Hey {target}, in case nobody told you today: you're loved, you're enough, and I'm so glad you're mine. — {owner}",
+  "{target}, no roast could ever do you justice. The kindest, brightest person I know. — {owner}",
+  "If I could pick anyone in any server, any world, any timeline, I'd still pick you, {target}. — {owner}",
+  "{target}, you're my favorite notification, my favorite person, and my favorite reason to smile. — {owner}",
+  "Roast {target}? Impossible. Every flaw I look for turns out to be something I adore. — {owner}",
+  "{target}, thank you for putting up with me, believing in me, and making home feel like a person. — {owner}",
+  "Whatever today throws at you, {target}, remember I'm on your side. Always. — {owner}",
+  "{target}, you're the best thing that ever happened to my life. I love you more than words can say. — {owner}",
+  "Dear {target}, you're the calm in my chaos and the sparkle in my gray days. — {owner}",
+];
+
 export const CURSED_ROASTS = [
   "{target}, your personality is a fucking disaster, and the worst part is how confidently you present it like something worth admiring.",
   "I've seen people embarrass themselves before, but you somehow turn it into a fucking lifestyle, {target}. At this point, even your bad decisions are tired of you.",
@@ -230,6 +244,13 @@ export function buildRoastMessage({ callerId, targetId, rng = Math.random }) {
     }
     const template = pickRandom(SELF_ROASTS, rng);
     return template.replaceAll('{user}', `<@${callerId}>`);
+  }
+
+  if (callerId === OWNER_ID && targetId === LOVERS_ID) {
+    const template = pickRandom(OWNER_TO_LOVER, rng);
+    return template
+      .replaceAll('{target}', `<@${targetId}>`)
+      .replaceAll('{owner}', `<@${OWNER_ID}>`);
   }
 
   if (targetId === LOVERS_ID) {

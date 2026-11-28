@@ -1,7 +1,7 @@
 import { randomUUID } from 'crypto';
 import { runImmediate, nowUnix } from '../../../shared/database.js';
 import { ensureUserAccountInTx, applyAccountDeltaInTx, TX_TYPE } from '../../../shared/transactions.js';
-import { createSessionState, markPlayerReady, resolvePendingItems, finishReloadBriefing, applyItemAction, shoot, applyLuckToShells } from '../core/game.js';
+import { createSessionState, markPlayerReady, resolvePendingItems, finishReloadBriefing, applyItemAction, shoot } from '../core/game.js';
 
 export const TURN_TIMEOUT_SEC = 180;
 export const CHALLENGE_EXPIRE_SEC = 600; // 10 minutes for PvP rematch acceptance
@@ -67,13 +67,8 @@ export function createAiSession(db, { guildId, discordUserId, bet, channelId, in
       p1Label: `<@${discordUserId}>`,
       p2Label: 'Dealer',
       initialRound,
+      p1Luck: user.luck,
     });
-
-    // Apply luck modifier to shells for p1
-    const p1Luck = user.luck || 0;
-    if (p1Luck !== 0) {
-      state.shells = applyLuckToShells(state.shells, p1Luck);
-    }
 
     db.prepare(`
       INSERT INTO buckshot_sessions (
@@ -164,17 +159,9 @@ export function acceptPvpChallenge(db, { guildId, sessionId, discordUserId, now 
       p1Label: `<@${row.p1_discord_id}>`,
       p2Label: `<@${discordUserId}>`,
       initialRound,
+      p1Luck: p1User?.luck,
+      p2Luck: p2User.luck,
     });
-
-    // Apply luck modifiers to shells for both players
-    // In PvP, we consider both players' luck (p1 luck - p2 luck)
-    const p1Luck = p1User?.luck || 0;
-    const p2Luck = p2User.luck || 0;
-    const netLuck = p1Luck - p2Luck;
-    
-    if (netLuck !== 0) {
-      state.shells = applyLuckToShells(state.shells, netLuck);
-    }
 
     db.prepare(`
       UPDATE buckshot_sessions

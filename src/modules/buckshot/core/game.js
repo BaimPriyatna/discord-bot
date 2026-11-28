@@ -12,60 +12,43 @@ function shuffleCrypto(arr) {
   return copy;
 }
 
+const LUCK_SHOT_PERCENT_PER_POINT = 8;
+
 /**
- * Apply luck modifier to shell distribution
- * Positive luck increases favorable shells (more blanks when you shoot yourself, more lives when shooting opponent)
- * Negative luck increases unfavorable shells
- * @param {string[]} shells - Shuffled shells array
- * @param {number} luck - Player luck (-3 to 3)
- * @returns {string[]} - Modified shells array
+ * Luck acts on whoever a shot is aimed at (self included): a lucky target may dodge a
+ * live shell, an unlucky target may take one in place of a blank. The swap keeps the
+ * live/blank counts intact and never touches a shell a player has already inspected.
  */
-export function applyLuckToShells(shells, luck) {
-  if (luck === 0 || !shells || shells.length < 2) return shells;
-  
-  const shellsCopy = [...shells];
-  
-  // Luck modifier: each point of luck gives ~8% chance to swap shells
-  const swapChance = Math.abs(luck) * 0.08;
-  
-  for (let i = 0; i < Math.min(3, shellsCopy.length); i++) {
-    if (Math.random() > swapChance) continue;
-    
-    const currentShell = shellsCopy[i];
-    
-    // Find shells to potentially swap with (from later positions)
-    const availableSwaps = [];
-    for (let j = i + 1; j < shellsCopy.length; j++) {
-      const potentialShell = shellsCopy[j];
-      
-      if (luck > 0 && potentialShell === 'blank' && currentShell === 'live') {
-        // Positive luck: prefer blanks in early positions (safer for self-shots)
-        availableSwaps.push(j);
-      } else if (luck < 0 && potentialShell === 'live' && currentShell === 'blank') {
-        // Negative luck: prefer lives in early positions (dangerous for self-shots)
-        availableSwaps.push(j);
-      }
-    }
-    
-    // Perform swap if we found suitable shells
-    if (availableSwaps.length > 0) {
-      const swapIdx = availableSwaps[randomInt(0, availableSwaps.length)];
-      const tmp = shellsCopy[i];
-      shellsCopy[i] = shellsCopy[swapIdx];
-      shellsCopy[swapIdx] = tmp;
-    }
+function applyLuckToShot(state, targetKey) {
+  const luck = (targetKey === 'p1' ? state.p1Luck : state.p2Luck) ?? 0;
+  if (luck === 0) return;
+  if (randomInt(100) >= Math.abs(luck) * LUCK_SHOT_PERCENT_PER_POINT) return;
+
+  const current = state.shellIndex;
+  const revealed = state.revealedShells ?? [];
+  const facing = luck > 0 ? 'live' : 'blank';
+  const replacement = luck > 0 ? 'blank' : 'live';
+  if (state.shells[current] !== facing || revealed.includes(current)) return;
+
+  const candidates = [];
+  for (let i = current + 1; i < state.shells.length; i++) {
+    if (state.shells[i] === replacement && !revealed.includes(i)) candidates.push(i);
   }
-  
-  return shellsCopy;
+  if (candidates.length === 0) return;
+
+  const swapIdx = candidates[randomInt(candidates.length)];
+  [state.shells[current], state.shells[swapIdx]] = [state.shells[swapIdx], state.shells[current]];
 }
 
-export function createSessionState({ p1Id, p2Id = 'dealer', isAi = false, p1Label = 'Player 1', p2Label = 'Dealer', initialRound = 1 }) {
+export function createSessionState({ p1Id, p2Id = 'dealer', isAi = false, p1Label = 'Player 1', p2Label = 'Dealer', initialRound = 1, p1Luck = 0, p2Luck = 0 }) {
   const state = {
     p1Id,
     p2Id,
     isAi,
     p1Label,
     p2Label,
+    p1Luck,
+    p2Luck,
     round: 0,
     p1Hp: 2,
     p2Hp: 2,
@@ -128,6 +111,7 @@ export function setupRound(state, roundNum, { isReload = false } = {}) {
   ];
   state.shells = shuffleCrypto(rawShells);
   state.shellIndex = 0;
+  state.revealedShells = [];
 
   let itemCount = randomInt(0, 5); // 0..4 per player
   if (isReload && prevItemCount !== null) {
@@ -254,6 +238,7 @@ export function shoot(state, actorKey, targetKey) {
   if (state.currentTurn !== actorKey) return { ok: false, error: 'Not your turn.' };
   if (targetKey !== 'p1' && targetKey !== 'p2') return { ok: false, error: 'Invalid target.' };
 
+  applyLuckToShot(state, targetKey);
   const shell = state.shells[state.shellIndex++];
   const damage = shell === 'live' ? (state.sawActive ? 2 : 1) : 0;
   state.sawActive = false;

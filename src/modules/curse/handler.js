@@ -8,6 +8,7 @@ import {
   updateLuckViaPray,
   getLuckClassification,
   getTimeUntilMidnightWIB,
+  rollLuck,
 } from './database.js';
 import { scheduleDailyLuckReset } from './scheduler.js';
 
@@ -84,7 +85,7 @@ async function handleCurseCommand(interaction, db) {
   }
   
   // Apply curse
-  applyCurse(db, userData.id);
+  applyCurse(db, target.id);
   
   await interaction.reply({
     embeds: [
@@ -96,7 +97,7 @@ async function handleCurseCommand(interaction, db) {
           { name: 'Curse Status', value: '`ACTIVE`', inline: true },
           { name: 'Luck', value: '`-3`', inline: true }
         )
-        .setFooter({ text: 'Their luck is now locked at -3 until the curse is cleansed.' })
+        .setFooter({ text: 'Their luck is locked at -3 in every server until the curse is cleansed.' })
     ]
   });
 }
@@ -139,7 +140,7 @@ async function handleCleanCommand(interaction, db) {
   }
   
   // Remove curse
-  removeCurse(db, userData.id);
+  removeCurse(db, target.id);
   
   await interaction.reply({
     embeds: [
@@ -235,8 +236,7 @@ async function handlePrayCommand(interaction, db) {
   
   const previousLuck = userData.luck;
   
-  // Generate new luck (-3 to 3)
-  const newLuck = Math.floor(Math.random() * 7) - 3;
+  const newLuck = rollLuck();
   
   // Update luck via pray
   const actualLuck = updateLuckViaPray(db, userData.id, newLuck);

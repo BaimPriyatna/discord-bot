@@ -45,10 +45,12 @@ export function ensureUserAccountInTx(db, guildId, discordUserId, now = nowUnix(
   const userId = randomUUID();
   const startingChips = guild.starting_chips;
 
+  const cursed = db.prepare('SELECT 1 FROM global_curses WHERE discord_user_id = ?').get(discordUserId);
+
   db.prepare(`
-    INSERT INTO users (id, guild_id, discord_user_id, balance, last_daily_claim_at, created_at)
-    VALUES (?, ?, ?, ?, NULL, ?)
-  `).run(userId, guildId, discordUserId, startingChips, now);
+    INSERT INTO users (id, guild_id, discord_user_id, balance, luck, is_cursed, last_daily_claim_at, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
+  `).run(userId, guildId, discordUserId, startingChips, cursed ? -3 : 0, cursed ? 1 : 0, now);
 
   db.prepare(`
     INSERT INTO chip_transactions (

@@ -23,6 +23,11 @@ CREATE TABLE IF NOT EXISTS users (
   UNIQUE(guild_id, discord_user_id)
 );
 
+CREATE TABLE IF NOT EXISTS global_curses (
+  discord_user_id TEXT PRIMARY KEY,
+  cursed_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS chip_transactions (
   id TEXT PRIMARY KEY,
   guild_id TEXT NOT NULL REFERENCES guilds(guild_id),

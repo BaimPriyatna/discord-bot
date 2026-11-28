@@ -123,9 +123,10 @@ describe('roast command', () => {
 
   it('handles /roast interaction and ignores other commands', async () => {
     const reply = vi.fn().mockResolvedValue(undefined);
+    // Caller is already cursed, so roasting the owner only sends the roast.
     const mockDb = {
       prepare: vi.fn().mockReturnValue({
-        get: vi.fn().mockReturnValue(null),
+        get: vi.fn().mockReturnValue({ 1: 1 }),
       }),
     };
 

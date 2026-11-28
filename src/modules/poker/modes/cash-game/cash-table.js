@@ -295,7 +295,7 @@ export function _startNextHandInTx(db, tableId, now = nowUnix()) {
     const player = seated[i];
     const luck = player.luck || 0;
     if (luck !== 0) {
-      hand.deck = applyLuckToDeck(hand.deck, i, luck);
+      hand.deck = applyLuckToDeck(hand.deck, i, luck, seated.length);
       // Re-deal hole cards from modified deck
       const seatKey = String(player.seat);
       const deckIdx = i * 2;
