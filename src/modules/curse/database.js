@@ -103,7 +103,7 @@ export function updateLuckViaPray(db, userId, newLuck) {
     const delta = clampedLuck - user.luck;
 
     db.prepare('UPDATE users SET luck = ?, last_pray_date = ?, last_pray_delta = ? WHERE id = ?')
-      .run(clampedLuck, now, delta, userId);
+      .run(clampedLuck, now, delta === 0 ? null : delta, userId);
 
     return clampedLuck;
   });

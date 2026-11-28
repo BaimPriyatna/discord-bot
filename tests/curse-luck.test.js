@@ -11,7 +11,10 @@ import {
   getTimeUntilMidnightWIB,
   randomizeLuckForAllUsers,
   rollLuck,
+  updateLuckViaPray,
 } from '../src/modules/curse/database.js';
+import { handleCommand as handleCurse, formatPrayLog } from '../src/modules/curse/handler.js';
+import { getEmoji } from '../src/shared/emojis.js';
 import { applyLuckToDeck, newDeck } from '../src/modules/poker/core/deck.js';
 import { createSessionState, shoot } from '../src/modules/buckshot/core/game.js';
 import { ITEM, useItem } from '../src/modules/buckshot/core/items.js';
@@ -256,5 +259,83 @@ describe('/roast karma curse', () => {
       const [head] = t.split('{target}');
       return interaction.reply.mock.calls[0][0].content.includes(head.trim());
     })).toBe(true);
+  });
+});
+
+describe('pray log records luck changes only', () => {
+  const guild = '100000000000000001';
+  const user = '200000000000000001';
+  let db;
+
+  beforeEach(() => {
+    db = openDatabase(':memory:');
+  });
+
+  function interactionFor(commandName) {
+    return {
+      commandName,
+      guildId: guild,
+      user: { id: user, toString: () => `<@${user}>` },
+      reply: vi.fn().mockResolvedValue(undefined),
+    };
+  }
+
+  const fieldNames = interaction => interaction.reply.mock.calls[0][0].embeds[0].data.fields.map(f => f.name);
+  const fieldValue = (interaction, name) =>
+    interaction.reply.mock.calls[0][0].embeds[0].data.fields.find(f => f.name === name)?.value;
+
+  it('formatPrayLog shows the signed difference and never uses the wait emoji', () => {
+    expect(formatPrayLog(-2)).toContain('`-2 luck`');
+    expect(formatPrayLog(3)).toContain('`+3 luck`');
+    for (const none of [0, null, undefined]) expect(formatPrayLog(none)).toBeNull();
+    const waitEmoji = getEmoji('pray_wait');
+    if (waitEmoji) {
+      expect(formatPrayLog(-1)).not.toContain(waitEmoji);
+      expect(formatPrayLog(1)).not.toContain(waitEmoji);
+    }
+  });
+
+  it('stores the difference only when luck actually changed', () => {
+    const row = getOrCreateUser(db, guild, user, 1000);
+    db.prepare('UPDATE users SET luck = 1 WHERE id = ?').run(row.id);
+
+    updateLuckViaPray(db, row.id, -1);
+    expect(getUserData(db, guild, user)).toMatchObject({ luck: -1, last_pray_delta: -2 });
+
+    updateLuckViaPray(db, row.id, -1);
+    expect(getUserData(db, guild, user)).toMatchObject({ luck: -1, last_pray_delta: null });
+  });
+
+  it('/pray while waiting is a plain wait screen, with a log line only after a luck change', async () => {
+    const row = getOrCreateUser(db, guild, user, 1000);
+    db.prepare('UPDATE users SET last_pray_date = ?, last_pray_delta = ? WHERE id = ?')
+      .run(Math.floor(Date.now() / 1000), -2, row.id);
+
+    const changed = interactionFor('pray');
+    await handleCurse(changed, db);
+    expect(fieldNames(changed)).toEqual(['Current Luck', 'Last Pray', 'Next Window']);
+    expect(fieldValue(changed, 'Last Pray')).toContain('`-2 luck`');
+
+    db.prepare('UPDATE users SET last_pray_delta = NULL WHERE id = ?').run(row.id);
+    const unchanged = interactionFor('pray');
+    await handleCurse(unchanged, db);
+    expect(fieldNames(unchanged)).toEqual(['Current Luck', 'Next Window']);
+  });
+
+  it('/status shows the pray log only on a day the luck changed', async () => {
+    const row = getOrCreateUser(db, guild, user, 1000);
+
+    const fresh = interactionFor('status');
+    await handleCurse(fresh, db);
+    expect(fieldNames(fresh)).toEqual(['Chips', 'Luck', 'Curse', 'Daily Pray', 'Reset In']);
+    expect(fieldValue(fresh, 'Daily Pray')).toContain('READY');
+
+    db.prepare('UPDATE users SET last_pray_date = ?, last_pray_delta = ? WHERE id = ?')
+      .run(Math.floor(Date.now() / 1000), 2, row.id);
+    const prayed = interactionFor('status');
+    await handleCurse(prayed, db);
+    expect(fieldNames(prayed)).toContain('Last Pray');
+    expect(fieldValue(prayed, 'Last Pray')).toContain('`+2 luck`');
+    expect(fieldValue(prayed, 'Daily Pray')).toContain('WAITING');
   });
 });
