@@ -1,0 +1,257 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS guilds (
+  guild_id TEXT PRIMARY KEY,
+  starting_chips INTEGER NOT NULL CHECK(starting_chips >= 0),
+  daily_reward INTEGER NOT NULL CHECK(daily_reward >= 0),
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  guild_id TEXT NOT NULL REFERENCES guilds(guild_id),
+  discord_user_id TEXT NOT NULL,
+  balance INTEGER NOT NULL CHECK(balance >= 0),
+  luck INTEGER NOT NULL DEFAULT 0 CHECK(luck BETWEEN -3 AND 3),
+  is_cursed INTEGER NOT NULL DEFAULT 0,
+  last_daily_claim_at INTEGER,
+  last_pray_date INTEGER,
+  created_at INTEGER NOT NULL,
+  UNIQUE(guild_id, discord_user_id)
+);
+
+CREATE TABLE IF NOT EXISTS chip_transactions (
+  id TEXT PRIMARY KEY,
+  guild_id TEXT NOT NULL REFERENCES guilds(guild_id),
+  user_id TEXT NOT NULL REFERENCES users(id),
+  type TEXT NOT NULL,
+  account_delta INTEGER NOT NULL,
+  balance_after INTEGER NOT NULL CHECK(balance_after >= 0),
+  table_id TEXT,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tables (
+  id TEXT PRIMARY KEY,
+  guild_id TEXT NOT NULL REFERENCES guilds(guild_id),
+  table_number INTEGER NOT NULL,
+  thread_id TEXT,
+  board_message_id TEXT,
+  creator_user_id TEXT NOT NULL REFERENCES users(id),
+  mode TEXT NOT NULL,
+  status TEXT NOT NULL,
+  small_blind INTEGER NOT NULL CHECK(small_blind > 0),
+  big_blind INTEGER NOT NULL CHECK(big_blind > small_blind),
+  min_buy_in INTEGER NOT NULL CHECK(min_buy_in >= big_blind),
+  max_buy_in INTEGER NOT NULL CHECK(max_buy_in >= min_buy_in),
+  max_players INTEGER NOT NULL CHECK(max_players BETWEEN 2 AND 6),
+  turn_timeout_sec INTEGER NOT NULL CHECK(turn_timeout_sec BETWEEN 10 AND 120),
+  blind_mode TEXT NOT NULL,
+  waiting_expires_at INTEGER NOT NULL,
+  intermission_ends_at INTEGER,
+  created_at INTEGER NOT NULL,
+  started_at INTEGER,
+  closed_at INTEGER,
+  UNIQUE(guild_id, table_number)
+);
+
+CREATE TABLE IF NOT EXISTS table_players (
+  id TEXT PRIMARY KEY,
+  table_id TEXT NOT NULL REFERENCES tables(id),
+  user_id TEXT NOT NULL REFERENCES users(id),
+  seat INTEGER NOT NULL,
+  stack INTEGER NOT NULL CHECK(stack >= 0),
+  status TEXT NOT NULL,
+  left_reason TEXT,
+  rebuy_deadline_at INTEGER,
+  joined_at INTEGER NOT NULL,
+  left_at INTEGER,
+  UNIQUE(table_id, seat),
+  UNIQUE(table_id, user_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_one_active_table_per_user
+ON table_players(user_id)
+WHERE status = 'seated';
+
+CREATE TABLE IF NOT EXISTS hands (
+  id TEXT PRIMARY KEY,
+  table_id TEXT NOT NULL REFERENCES tables(id),
+  hand_number INTEGER NOT NULL,
+  dealer_seat INTEGER NOT NULL,
+  small_blind INTEGER NOT NULL,
+  big_blind INTEGER NOT NULL,
+  phase TEXT NOT NULL,
+  status TEXT NOT NULL,
+  community_cards TEXT,
+  deck_order TEXT,
+  current_seat INTEGER,
+  turn_deadline_at INTEGER,
+  state_version INTEGER NOT NULL DEFAULT 0,
+  started_at INTEGER NOT NULL,
+  completed_at INTEGER,
+  UNIQUE(table_id, hand_number)
+);
+
+CREATE TABLE IF NOT EXISTS hand_players (
+  id TEXT PRIMARY KEY,
+  hand_id TEXT NOT NULL REFERENCES hands(id),
+  table_player_id TEXT NOT NULL REFERENCES table_players(id),
+  hole_cards TEXT,
+  starting_stack INTEGER NOT NULL CHECK(starting_stack >= 0),
+  status TEXT NOT NULL,
+  total_contributed INTEGER NOT NULL DEFAULT 0 CHECK(total_contributed >= 0),
+  won_amount INTEGER NOT NULL DEFAULT 0 CHECK(won_amount >= 0),
+  hand_name TEXT,
+  UNIQUE(hand_id, table_player_id)
+);
+
+CREATE TABLE IF NOT EXISTS bets (
+  id TEXT PRIMARY KEY,
+  hand_id TEXT NOT NULL REFERENCES hands(id),
+  hand_player_id TEXT NOT NULL REFERENCES hand_players(id),
+  sequence INTEGER NOT NULL,
+  phase TEXT NOT NULL,
+  action TEXT NOT NULL,
+  amount INTEGER NOT NULL CHECK(amount >= 0),
+  interaction_id TEXT UNIQUE,
+  created_at INTEGER NOT NULL,
+  UNIQUE(hand_id, sequence)
+);
+
+CREATE TABLE IF NOT EXISTS bot_config (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS buckshot_sessions (
+  id TEXT PRIMARY KEY,
+  guild_id TEXT NOT NULL REFERENCES guilds(guild_id),
+  mode TEXT NOT NULL,
+  p1_user_id TEXT NOT NULL REFERENCES users(id),
+  p1_discord_id TEXT NOT NULL,
+  p2_user_id TEXT REFERENCES users(id),
+  p2_discord_id TEXT,
+  channel_id TEXT NOT NULL,
+  challenge_msg_id TEXT,
+  thread_id TEXT,
+  board_msg_id TEXT,
+  round_info_msg_id TEXT,
+  bet INTEGER NOT NULL CHECK(bet > 0),
+  status TEXT NOT NULL DEFAULT 'waiting',
+  winner TEXT,
+  state_json TEXT NOT NULL,
+  state_version INTEGER NOT NULL DEFAULT 0,
+  turn_deadline_at INTEGER,
+  expires_at INTEGER,
+  consecutive_timeouts INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+`;
+
+/**
+ * Open SQLite database with WAL mode, foreign keys, and schema initialization.
+ * @param {string} dbPath
+ * @returns {import('better-sqlite3').Database}
+ */
+export function openDatabase(dbPath = 'data/bot.db') {
+  if (dbPath !== ':memory:') {
+    fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
+  }
+  const db = new Database(dbPath);
+  db.pragma('journal_mode = WAL');
+  db.pragma('foreign_keys = ON');
+  db.exec(SCHEMA_SQL);
+  return db;
+}
+
+const CONFIG_KEYS = ['DISCORD_TOKEN', 'DISCORD_CLIENT_ID', 'DISCORD_GUILD_ID', 'BOT_DB_PATH'];
+
+const ENV_FORM_TEMPLATE = [
+  '# Formulir sementara: isi nilai lalu jalankan bot untuk menyimpan ke database.',
+  '# Setelah tersimpan ke data/bot.db, formulir ini otomatis dikosongkan lagi.',
+  'DISCORD_TOKEN=',
+  'DISCORD_CLIENT_ID=',
+  'DISCORD_GUILD_ID=',
+  '',
+].join('\n');
+
+export function parseEnvFile(envPath = '.env') {
+  if (!fs.existsSync(envPath)) return {};
+  const result = {};
+  for (const rawLine of fs.readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eqIdx = line.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = line.slice(0, eqIdx).trim();
+    let val = line.slice(eqIdx + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    if (val) result[key] = val;
+  }
+  return result;
+}
+
+/**
+ * Ingest non-empty values from .env form into SQLite bot_config, clear the form,
+ * then return effective config (process.env overrides persisted DB values).
+ */
+export function resolveBotConfig(db, { envPath = '.env' } = {}) {
+  const formValues = parseEnvFile(envPath);
+  const now = nowUnix();
+
+  const upsert = db.prepare(`
+    INSERT INTO bot_config (key, value, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+  `);
+
+  let ingested = false;
+  runImmediate(db, () => {
+    for (const key of CONFIG_KEYS) {
+      if (formValues[key]) {
+        upsert.run(key, formValues[key], now);
+        ingested = true;
+      }
+    }
+  });
+
+  if (ingested && fs.existsSync(envPath)) {
+    fs.writeFileSync(envPath, ENV_FORM_TEMPLATE, 'utf8');
+  }
+
+  const stored = {};
+  for (const row of db.prepare('SELECT key, value FROM bot_config').all()) {
+    stored[row.key] = row.value;
+  }
+
+  return {
+    DISCORD_TOKEN: process.env.DISCORD_TOKEN || stored.DISCORD_TOKEN,
+    DISCORD_CLIENT_ID: process.env.DISCORD_CLIENT_ID || stored.DISCORD_CLIENT_ID,
+    DISCORD_GUILD_ID: process.env.DISCORD_GUILD_ID || stored.DISCORD_GUILD_ID,
+    BOT_DB_PATH: process.env.BOT_DB_PATH || process.env.POKER_DB_PATH || stored.BOT_DB_PATH || 'data/bot.db',
+  };
+}
+
+/**
+ * Run a synchronous function inside a BEGIN IMMEDIATE transaction.
+ * @template T
+ * @param {import('better-sqlite3').Database} db
+ * @param {() => T} fn
+ * @returns {T}
+ */
+export function runImmediate(db, fn) {
+  return db.transaction(fn).immediate();
+}
+
+export function nowUnix() {
+  return Math.floor(Date.now() / 1000);
+}

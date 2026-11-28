@@ -1,0 +1,180 @@
+import { randomUUID } from 'crypto';
+import { runImmediate, nowUnix } from './database.js';
+
+export const DEFAULT_STARTING_CHIPS = 1000;
+export const DEFAULT_DAILY_REWARD = 200;
+export const DAILY_COOLDOWN_SEC = 86400;
+
+export const TX_TYPE = {
+  STARTING_GRANT: 'starting_grant',
+  DAILY_CLAIM: 'daily_claim',
+  BUY_IN: 'buy_in',
+  REBUY: 'rebuy',
+  TOP_UP: 'top_up',
+  CASH_OUT: 'cash_out',
+  RECOVERY_REFUND: 'recovery_refund',
+  BUCKSHOT_BET: 'buckshot_bet',
+  BUCKSHOT_WIN: 'buckshot_win',
+  BUCKSHOT_REFUND: 'buckshot_refund',
+};
+
+/**
+ * Ensure guild row exists with default economy config.
+ */
+export function ensureGuild(db, guildId, now = nowUnix()) {
+  db.prepare(`
+    INSERT OR IGNORE INTO guilds (guild_id, starting_chips, daily_reward, created_at)
+    VALUES (?, ?, ?, ?)
+  `).run(guildId, DEFAULT_STARTING_CHIPS, DEFAULT_DAILY_REWARD, now);
+
+  return db.prepare('SELECT * FROM guilds WHERE guild_id = ?').get(guildId);
+}
+
+/**
+ * Ensure user account exists for (guildId, discordUserId).
+ * Grants starting_chips atomically on first creation.
+ * Must be called inside an active transaction or will open its own.
+ */
+export function ensureUserAccountInTx(db, guildId, discordUserId, now = nowUnix()) {
+  const existing = db
+    .prepare('SELECT * FROM users WHERE guild_id = ? AND discord_user_id = ?')
+    .get(guildId, discordUserId);
+  if (existing) return existing;
+
+  const guild = ensureGuild(db, guildId, now);
+  const userId = randomUUID();
+  const startingChips = guild.starting_chips;
+
+  db.prepare(`
+    INSERT INTO users (id, guild_id, discord_user_id, balance, last_daily_claim_at, created_at)
+    VALUES (?, ?, ?, ?, NULL, ?)
+  `).run(userId, guildId, discordUserId, startingChips, now);
+
+  db.prepare(`
+    INSERT INTO chip_transactions (
+      id, guild_id, user_id, type, account_delta, balance_after, table_id, idempotency_key, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
+  `).run(
+    randomUUID(),
+    guildId,
+    userId,
+    TX_TYPE.STARTING_GRANT,
+    startingChips,
+    startingChips,
+    `starting_grant:${userId}`,
+    now
+  );
+
+  return db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+}
+
+export function getOrCreateUser(db, guildId, discordUserId, now = nowUnix()) {
+  return runImmediate(db, () => ensureUserAccountInTx(db, guildId, discordUserId, now));
+}
+
+/**
+ * Apply a balance change and append a ledger entry inside the current transaction.
+ * Rejects duplicate idempotency keys and insufficient balance.
+ */
+export function applyAccountDeltaInTx(
+  db,
+  { guildId, userId, type, delta, tableId = null, idempotencyKey, now = nowUnix() }
+) {
+  const dup = db
+    .prepare('SELECT id FROM chip_transactions WHERE idempotency_key = ?')
+    .get(idempotencyKey);
+  if (dup) {
+    return { ok: false, duplicate: true, error: 'This action has already been processed.' };
+  }
+
+  const user = db.prepare('SELECT * FROM users WHERE id = ? AND guild_id = ?').get(userId, guildId);
+  if (!user) {
+    return { ok: false, error: 'Account not found.' };
+  }
+
+  const newBalance = user.balance + delta;
+  if (newBalance < 0) {
+    return { ok: false, error: 'Not enough balance.' };
+  }
+
+  const info = db
+    .prepare('UPDATE users SET balance = ? WHERE id = ? AND balance + ? >= 0')
+    .run(newBalance, userId, delta);
+
+  if (info.changes === 0) {
+    return { ok: false, error: 'Not enough balance.' };
+  }
+
+  db.prepare(`
+    INSERT INTO chip_transactions (
+      id, guild_id, user_id, type, account_delta, balance_after, table_id, idempotency_key, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(randomUUID(), guildId, userId, type, delta, newBalance, tableId, idempotencyKey, now);
+
+  return { ok: true, balanceAfter: newBalance };
+}
+
+/**
+ * Claim rolling 24-hour UTC daily reward atomically.
+ */
+export function claimDaily(db, guildId, discordUserId, interactionId, now = nowUnix()) {
+  return runImmediate(db, () => {
+    const dup = db
+      .prepare('SELECT id FROM chip_transactions WHERE idempotency_key = ?')
+      .get(interactionId);
+    if (dup) {
+      return { ok: false, duplicate: true, error: 'This claim has already been processed.' };
+    }
+
+    const user = ensureUserAccountInTx(db, guildId, discordUserId, now);
+    const guild = db.prepare('SELECT * FROM guilds WHERE guild_id = ?').get(guildId);
+    const reward = guild.daily_reward;
+
+    const info = db
+      .prepare(`
+        UPDATE users
+        SET balance = balance + ?, last_daily_claim_at = ?
+        WHERE id = ?
+          AND (last_daily_claim_at IS NULL OR ? - last_daily_claim_at >= ?)
+      `)
+      .run(reward, now, user.id, now, DAILY_COOLDOWN_SEC);
+
+    if (info.changes === 0) {
+      return {
+        ok: false,
+        reason: 'cooldown',
+        nextClaimAt: user.last_daily_claim_at + DAILY_COOLDOWN_SEC,
+      };
+    }
+
+    const updated = db.prepare('SELECT balance FROM users WHERE id = ?').get(user.id);
+
+    db.prepare(`
+      INSERT INTO chip_transactions (
+        id, guild_id, user_id, type, account_delta, balance_after, table_id, idempotency_key, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)
+    `).run(
+      randomUUID(),
+      guildId,
+      user.id,
+      TX_TYPE.DAILY_CLAIM,
+      reward,
+      updated.balance,
+      interactionId,
+      now
+    );
+
+    return { ok: true, reward, balanceAfter: updated.balance };
+  });
+}
+
+/**
+ * Verify ledger invariant for a user: users.balance === SUM(chip_transactions.account_delta).
+ */
+export function verifyUserLedgerInvariant(db, userId) {
+  const user = db.prepare('SELECT balance FROM users WHERE id = ?').get(userId);
+  const sumRow = db
+    .prepare('SELECT COALESCE(SUM(account_delta), 0) AS total FROM chip_transactions WHERE user_id = ?')
+    .get(userId);
+  return user && user.balance === sumRow.total;
+}
