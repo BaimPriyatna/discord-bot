@@ -10,8 +10,9 @@ import * as pokerHandler from './modules/poker/handler.js';
 import * as buckshotHandler from './modules/buckshot/handler.js';
 import * as roastHandler from './modules/roast/handler.js';
 import * as curseHandler from './modules/curse/handler.js';
+import * as gtBillboardHandler from './modules/gt-billboard/handler.js';
 
-const GAME_HANDLERS = [pokerHandler, buckshotHandler, roastHandler, curseHandler];
+const GAME_HANDLERS = [pokerHandler, buckshotHandler, roastHandler, curseHandler, gtBillboardHandler];
 
 // ── Build combined command list ──────────────────────────────────────────────
 const ALL_COMMANDS = GAME_HANDLERS.flatMap(h => h.commands);
