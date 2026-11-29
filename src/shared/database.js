@@ -159,6 +159,110 @@ CREATE TABLE IF NOT EXISTS buckshot_sessions (
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS gt_items (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS gt_billboards (
+  id TEXT PRIMARY KEY,
+  guild_id TEXT NOT NULL REFERENCES guilds(guild_id),
+  discord_user_id TEXT NOT NULL,
+  type TEXT NOT NULL CHECK(type IN ('BUY', 'SELL')),
+  status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft', 'active', 'paused', 'closed', 'expired')),
+  negotiation_mode TEXT NOT NULL DEFAULT 'flexible' CHECK(negotiation_mode IN ('flexible', 'firm')),
+  transaction_method TEXT NOT NULL CHECK(transaction_method IN ('vending_machine', 'trade')),
+  world_name TEXT,
+  world_note TEXT,
+  channel_id TEXT,
+  message_id TEXT,
+  revision INTEGER NOT NULL DEFAULT 0,
+  expires_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  -- One active BUY and one active SELL per user per guild
+  UNIQUE(guild_id, discord_user_id, type)
+);
+
+CREATE TABLE IF NOT EXISTS gt_listings (
+  id TEXT PRIMARY KEY,
+  billboard_id TEXT NOT NULL REFERENCES gt_billboards(id),
+  item_name TEXT NOT NULL,
+  quantity INTEGER CHECK(quantity > 0),
+  is_tons INTEGER NOT NULL DEFAULT 0,
+  pricing_mode TEXT NOT NULL CHECK(pricing_mode IN ('wl_per_item', 'per_wl', 'open')),
+  price_amount INTEGER CHECK(price_amount > 0),
+  price_currency TEXT CHECK(price_currency IN ('WL', 'DL', 'BGL')),
+  reserved_quantity INTEGER NOT NULL DEFAULT 0,
+  note TEXT,
+  position INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS gt_transactions (
+  id TEXT PRIMARY KEY,
+  billboard_id TEXT NOT NULL REFERENCES gt_billboards(id),
+  owner_discord_id TEXT NOT NULL,
+  counterparty_discord_id TEXT NOT NULL,
+  buyer_discord_id TEXT NOT NULL,
+  seller_discord_id TEXT NOT NULL,
+  transaction_method TEXT NOT NULL DEFAULT 'trade',
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'countered', 'completed', 'rejected', 'cancelled', 'expired')),
+  current_offer_id TEXT,
+  billboard_revision INTEGER NOT NULL,
+  expires_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS gt_transaction_items (
+  id TEXT PRIMARY KEY,
+  transaction_id TEXT NOT NULL REFERENCES gt_transactions(id),
+  listing_id TEXT NOT NULL REFERENCES gt_listings(id),
+  item_name TEXT NOT NULL,
+  quantity INTEGER NOT NULL CHECK(quantity > 0),
+  agreed_quantity INTEGER,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS gt_offers (
+  id TEXT PRIMARY KEY,
+  transaction_id TEXT NOT NULL REFERENCES gt_transactions(id),
+  version INTEGER NOT NULL,
+  created_by_discord_id TEXT NOT NULL,
+  -- currency_amount_wl / currency_display kept for backwards compat; superseded by gt_offer_components
+  currency_amount_wl INTEGER NOT NULL DEFAULT 0,
+  currency_display TEXT,
+  note TEXT,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'accepted', 'rejected', 'cancelled', 'expired', 'superseded')),
+  created_at INTEGER NOT NULL,
+  responded_at INTEGER,
+  UNIQUE(transaction_id, version)
+);
+
+-- Each offer's exchange is stored as individual components (item or currency per side).
+CREATE TABLE IF NOT EXISTS gt_offer_components (
+  id TEXT PRIMARY KEY,
+  offer_id TEXT NOT NULL REFERENCES gt_offers(id),
+  side TEXT NOT NULL CHECK(side IN ('seller_gives', 'buyer_gives')),
+  component_type TEXT NOT NULL CHECK(component_type IN ('item', 'currency')),
+  item_name TEXT,
+  currency TEXT CHECK(currency IN ('WL', 'DL', 'BGL')),
+  quantity INTEGER NOT NULL CHECK(quantity > 0)
+);
+
+CREATE TABLE IF NOT EXISTS gt_transaction_events (
+  id TEXT PRIMARY KEY,
+  billboard_id TEXT REFERENCES gt_billboards(id),
+  transaction_id TEXT REFERENCES gt_transactions(id),
+  event_type TEXT NOT NULL,
+  actor_discord_id TEXT,
+  payload_json TEXT,
+  created_at INTEGER NOT NULL
+);
 `;
 
 /**
@@ -174,7 +278,24 @@ export function openDatabase(dbPath = 'data/bot.db') {
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
   db.exec(SCHEMA_SQL);
+  applyMigrations(db);
   return db;
+}
+
+/**
+ * Idempotent migrations for schema changes that ALTER TABLE can handle.
+ */
+function applyMigrations(db) {
+  const existing = col => db.prepare(
+    `SELECT COUNT(*) AS n FROM pragma_table_info(?) WHERE name = ?`
+  ).get(col.table, col.col).n > 0;
+
+  if (!existing({ table: 'gt_transactions', col: 'transaction_method' })) {
+    db.exec(`ALTER TABLE gt_transactions ADD COLUMN transaction_method TEXT NOT NULL DEFAULT 'trade'`);
+  }
+  if (!existing({ table: 'gt_offers', col: 'note' })) {
+    db.exec(`ALTER TABLE gt_offers ADD COLUMN note TEXT`);
+  }
 }
 
 const CONFIG_KEYS = ['DISCORD_TOKEN', 'DISCORD_CLIENT_ID', 'DISCORD_GUILD_ID', 'BOT_DB_PATH'];
