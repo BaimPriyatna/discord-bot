@@ -16,6 +16,9 @@ export const TX_TYPE = {
   BUCKSHOT_BET: 'buckshot_bet',
   BUCKSHOT_WIN: 'buckshot_win',
   BUCKSHOT_REFUND: 'buckshot_refund',
+  AUCTION_BID_HOLD: 'auction_bid_hold',
+  AUCTION_REFUND: 'auction_refund',
+  STASH_SELL: 'stash_sell',
 };
 
 /**

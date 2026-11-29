@@ -41,6 +41,23 @@ CREATE TABLE IF NOT EXISTS chip_transactions (
   created_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS stash_items (
+  user_id TEXT NOT NULL REFERENCES users(id),
+  item_id TEXT NOT NULL,
+  quantity INTEGER NOT NULL CHECK(quantity >= 0),
+  reserved INTEGER NOT NULL DEFAULT 0 CHECK(reserved >= 0),
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, item_id),
+  CHECK(reserved <= quantity)
+);
+
+CREATE TABLE IF NOT EXISTS auction_settlements (
+  auction_id TEXT PRIMARY KEY,
+  guild_id TEXT NOT NULL REFERENCES guilds(guild_id),
+  outcome TEXT NOT NULL,
+  settled_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS tables (
   id TEXT PRIMARY KEY,
   guild_id TEXT NOT NULL REFERENCES guilds(guild_id),
