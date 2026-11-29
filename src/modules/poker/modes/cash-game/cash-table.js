@@ -249,9 +249,10 @@ export function _startNextHandInTx(db, tableId, now = nowUnix()) {
 
   const seated = db
     .prepare(`
-      SELECT tp.*, u.discord_user_id, u.luck
+      SELECT tp.*, u.discord_user_id, gp.luck
       FROM table_players tp
       JOIN users u ON u.id = tp.user_id
+      LEFT JOIN global_players gp ON gp.discord_user_id = u.discord_user_id
       WHERE tp.table_id = ? AND tp.status = 'seated' AND tp.stack > 0
       ORDER BY tp.seat ASC
     `)

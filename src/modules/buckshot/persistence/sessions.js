@@ -67,7 +67,7 @@ export function createAiSession(db, { guildId, discordUserId, bet, channelId, in
       p1Label: `<@${discordUserId}>`,
       p2Label: 'Dealer',
       initialRound,
-      p1Luck: user.luck,
+      p1Luck: db.prepare('SELECT luck FROM global_players WHERE discord_user_id = ?').get(discordUserId)?.luck ?? 0,
     });
 
     db.prepare(`
@@ -148,8 +148,8 @@ export function acceptPvpChallenge(db, { guildId, sessionId, discordUserId, now 
     });
     if (!debit.ok) return debit;
 
-    // Get p1 user data for luck
-    const p1User = db.prepare('SELECT luck FROM users WHERE id = ?').get(row.p1_user_id);
+    // Get luck from global_players for both players
+    const p1GlobalPlayer = db.prepare('SELECT luck FROM global_players WHERE discord_user_id = ?').get(row.p1_discord_id);
 
     const initialRound = JSON.parse(row.state_json || '{}').initialRound ?? 1;
     const state = createSessionState({
@@ -159,8 +159,8 @@ export function acceptPvpChallenge(db, { guildId, sessionId, discordUserId, now 
       p1Label: `<@${row.p1_discord_id}>`,
       p2Label: `<@${discordUserId}>`,
       initialRound,
-      p1Luck: p1User?.luck,
-      p2Luck: p2User.luck,
+      p1Luck: p1GlobalPlayer?.luck ?? 0,
+      p2Luck: db.prepare('SELECT luck FROM global_players WHERE discord_user_id = ?').get(discordUserId)?.luck ?? 0,
     });
 
     db.prepare(`

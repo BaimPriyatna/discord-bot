@@ -31,6 +31,19 @@ export function ensureGuild(db, guildId, now = nowUnix()) {
 }
 
 /**
+ * Ensure global_players record exists for a Discord user.
+ * Must be called inside an active transaction.
+ */
+function ensureGlobalPlayerInTx(db, discordUserId, now = nowUnix()) {
+  db.prepare(`
+    INSERT OR IGNORE INTO global_players (discord_user_id, luck, is_cursed, last_daily_claim_at, last_pray_date, last_pray_delta, created_at)
+    VALUES (?, 0, 0, NULL, NULL, NULL, ?)
+  `).run(discordUserId, now);
+
+  return db.prepare('SELECT * FROM global_players WHERE discord_user_id = ?').get(discordUserId);
+}
+
+/**
  * Ensure user account exists for (guildId, discordUserId).
  * Grants starting_chips atomically on first creation.
  * Must be called inside an active transaction or will open its own.
@@ -45,12 +58,13 @@ export function ensureUserAccountInTx(db, guildId, discordUserId, now = nowUnix(
   const userId = randomUUID();
   const startingChips = guild.starting_chips;
 
-  const cursed = db.prepare('SELECT 1 FROM global_curses WHERE discord_user_id = ?').get(discordUserId);
+  // Ensure global player record exists (inherits curse if already cursed)
+  ensureGlobalPlayerInTx(db, discordUserId, now);
 
   db.prepare(`
-    INSERT INTO users (id, guild_id, discord_user_id, balance, luck, is_cursed, last_daily_claim_at, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, NULL, ?)
-  `).run(userId, guildId, discordUserId, startingChips, cursed ? -3 : 0, cursed ? 1 : 0, now);
+    INSERT INTO users (id, guild_id, discord_user_id, balance, created_at)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(userId, guildId, discordUserId, startingChips, now);
 
   db.prepare(`
     INSERT INTO chip_transactions (
@@ -117,7 +131,8 @@ export function applyAccountDeltaInTx(
 }
 
 /**
- * Claim rolling 24-hour UTC daily reward atomically.
+ * Claim daily reward. Cooldown is tracked globally in global_players, so it
+ * applies across every guild the user is in.
  */
 export function claimDaily(db, guildId, discordUserId, interactionId, now = nowUnix()) {
   return runImmediate(db, () => {
@@ -132,22 +147,26 @@ export function claimDaily(db, guildId, discordUserId, interactionId, now = nowU
     const guild = db.prepare('SELECT * FROM guilds WHERE guild_id = ?').get(guildId);
     const reward = guild.daily_reward;
 
-    const info = db
-      .prepare(`
-        UPDATE users
-        SET balance = balance + ?, last_daily_claim_at = ?
-        WHERE id = ?
-          AND (last_daily_claim_at IS NULL OR ? - last_daily_claim_at >= ?)
-      `)
-      .run(reward, now, user.id, now, DAILY_COOLDOWN_SEC);
+    // Cooldown lives in global_players — same across all servers.
+    const globalPlayer = db
+      .prepare('SELECT last_daily_claim_at FROM global_players WHERE discord_user_id = ?')
+      .get(discordUserId);
 
-    if (info.changes === 0) {
+    const lastClaim = globalPlayer?.last_daily_claim_at ?? null;
+
+    if (lastClaim !== null && now - lastClaim < DAILY_COOLDOWN_SEC) {
       return {
         ok: false,
         reason: 'cooldown',
-        nextClaimAt: user.last_daily_claim_at + DAILY_COOLDOWN_SEC,
+        nextClaimAt: lastClaim + DAILY_COOLDOWN_SEC,
       };
     }
+
+    // Credit the balance.
+    db.prepare('UPDATE users SET balance = balance + ? WHERE id = ?').run(reward, user.id);
+
+    // Record cooldown globally.
+    db.prepare('UPDATE global_players SET last_daily_claim_at = ? WHERE discord_user_id = ?').run(now, discordUserId);
 
     const updated = db.prepare('SELECT balance FROM users WHERE id = ?').get(user.id);
 

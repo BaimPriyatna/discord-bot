@@ -6,6 +6,7 @@
     "start": "node src/bot.js",
     "test": "vitest run",
     "migrate:curse-luck": "node scripts/migrate-add-curse-luck.js",
+    "migrate:global-players": "node scripts/migrate-global-players.js",
     "generate:cards": "node scripts/generate-cards.js",
     "generate:emojis": "node scripts/generate-emojis.js",
     "generate:buckshot-emojis": "node scripts/generate-buckshot-emojis.js",

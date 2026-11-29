@@ -3,9 +3,12 @@ import { OWNER_ID } from '../roast/roasts.js';
 import { getEmoji } from '../../shared/emojis.js';
 import {
   getUserData,
+  getGlobalPlayerData,
   applyCurse,
   removeCurse,
+  isCursed,
   canPrayToday,
+  canPrayTodayForUser,
   updateLuckViaPray,
   getLuckClassification,
   getTimeUntilMidnightWIB,
@@ -82,16 +85,9 @@ async function handleCurseCommand(interaction, db) {
   }
 
   const target = interaction.options.getUser('user', true);
-  const userData = getUserData(db, interaction.guildId, target.id);
 
-  if (!userData) {
-    return await interaction.reply({
-      content: `${target} is not registered in the system yet.`,
-      ephemeral: true
-    });
-  }
-
-  if (userData.is_cursed) {
+  // Check global curse status
+  if (isCursed(db, target.id)) {
     return await interaction.reply({
       embeds: [
         new EmbedBuilder()
@@ -106,6 +102,7 @@ async function handleCurseCommand(interaction, db) {
     });
   }
 
+  // Apply curse globally
   applyCurse(db, target.id);
 
   await interaction.reply({
@@ -141,16 +138,9 @@ async function handleCleanCommand(interaction, db) {
   }
 
   const target = interaction.options.getUser('user', true);
-  const userData = getUserData(db, interaction.guildId, target.id);
 
-  if (!userData) {
-    return await interaction.reply({
-      content: `${target} is not registered in the system yet.`,
-      ephemeral: true
-    });
-  }
-
-  if (!userData.is_cursed) {
+  // Check global curse status
+  if (!isCursed(db, target.id)) {
     return await interaction.reply({
       embeds: [
         new EmbedBuilder()
@@ -164,6 +154,7 @@ async function handleCleanCommand(interaction, db) {
     });
   }
 
+  // Remove curse globally
   removeCurse(db, target.id);
 
   await interaction.reply({
@@ -202,6 +193,7 @@ async function handleStatusCommand(interaction, db) {
   const luckClassification = getLuckClassification(userData.luck);
   const luckEmoji = getLuckEmoji(userData.luck);
   const luckFlavour = LUCK_FLAVOUR[userData.luck] ?? '';
+  // canPrayToday is a pure function — pass the stored timestamp directly
   const prayAvailable = canPrayToday(userData.last_pray_date);
   const prayStatus = prayAvailable
     ? '`READY`'
@@ -245,24 +237,18 @@ async function handleStatusCommand(interaction, db) {
 }
 
 async function handlePrayCommand(interaction, db) {
-  const userData = getUserData(db, interaction.guildId, interaction.user.id);
+  // getGlobalPlayerData creates the record if missing, so this never returns null
+  const globalData = getGlobalPlayerData(db, interaction.user.id);
 
-  if (!userData) {
-    return await interaction.reply({
-      content: 'You are not registered in the system yet. Try playing a game first!',
-      ephemeral: true
-    });
-  }
-
-  if (!canPrayToday(userData.last_pray_date)) {
+  // Check global pray cooldown (pure function, pass stored timestamp)
+  if (!canPrayToday(globalData.last_pray_date)) {
     const resetTime = getTimeUntilMidnightWIB();
-    const luckEmoji = getLuckEmoji(userData.luck);
-    const luckClassification = getLuckClassification(userData.luck);
-
-    const prayLog = formatPrayLog(userData.last_pray_delta);
+    const luckEmoji = getLuckEmoji(globalData.luck);
+    const luckClassification = getLuckClassification(globalData.luck);
+    const prayLog = formatPrayLog(globalData.last_pray_delta);
 
     const fields = [
-      { name: 'Current Luck', value: `${luckEmoji ? `${luckEmoji} ` : ''}\`${userData.luck}\` ${luckClassification}`, inline: true },
+      { name: 'Current Luck', value: `${luckEmoji ? `${luckEmoji} ` : ''}\`${globalData.luck}\` ${luckClassification}`, inline: true },
     ];
     if (prayLog) fields.push({ name: 'Last Pray', value: prayLog, inline: true });
     fields.push({ name: 'Next Window', value: prefixEmoji('hourglass', `\`${resetTime}\``), inline: true });
@@ -282,7 +268,7 @@ async function handlePrayCommand(interaction, db) {
   }
 
   // If cursed, prayer doesn't help and does not consume daily pray
-  if (userData.is_cursed) {
+  if (globalData.is_cursed) {
     return await interaction.reply({
       embeds: [
         new EmbedBuilder()
@@ -302,9 +288,12 @@ async function handlePrayCommand(interaction, db) {
     });
   }
 
-  const previousLuck = userData.luck;
+  const previousLuck = globalData.luck;
   const newLuck = rollLuck();
-  const actualLuck = updateLuckViaPray(db, userData.id, newLuck);
+  
+  // Update globally
+  const result = updateLuckViaPray(db, interaction.user.id, newLuck);
+  const actualLuck = result.actualLuck;
 
   let header, description, color;
 

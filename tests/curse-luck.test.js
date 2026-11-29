@@ -203,8 +203,9 @@ describe('global curse', () => {
     expect(getUserData(db, guildA, user)).toMatchObject({ is_cursed: 0, luck: -3 });
     expect(getUserData(db, guildB, user)).toMatchObject({ is_cursed: 0, luck: -3 });
 
+    // New guild account inherits the same global luck (-3 until rerolled)
     getOrCreateUser(db, '100000000000000003', user, 1002);
-    expect(getUserData(db, '100000000000000003', user)).toMatchObject({ is_cursed: 0, luck: 0 });
+    expect(getUserData(db, '100000000000000003', user)).toMatchObject({ is_cursed: 0, luck: -3 });
   });
 
   it('daily reset keeps cursed users at -3 and rerolls others within range', () => {
@@ -296,20 +297,20 @@ describe('pray log records luck changes only', () => {
   });
 
   it('stores the difference only when luck actually changed', () => {
-    const row = getOrCreateUser(db, guild, user, 1000);
-    db.prepare('UPDATE users SET luck = 1 WHERE id = ?').run(row.id);
+    getOrCreateUser(db, guild, user, 1000);
+    db.prepare('UPDATE global_players SET luck = 1 WHERE discord_user_id = ?').run(user);
 
-    updateLuckViaPray(db, row.id, -1);
+    updateLuckViaPray(db, user, -1);
     expect(getUserData(db, guild, user)).toMatchObject({ luck: -1, last_pray_delta: -2 });
 
-    updateLuckViaPray(db, row.id, -1);
+    updateLuckViaPray(db, user, -1);
     expect(getUserData(db, guild, user)).toMatchObject({ luck: -1, last_pray_delta: null });
   });
 
   it('/pray while waiting is a plain wait screen, with a log line only after a luck change', async () => {
-    const row = getOrCreateUser(db, guild, user, 1000);
-    db.prepare('UPDATE users SET last_pray_date = ?, last_pray_delta = ? WHERE id = ?')
-      .run(Math.floor(Date.now() / 1000), -2, row.id);
+    getOrCreateUser(db, guild, user, 1000);
+    db.prepare('UPDATE global_players SET last_pray_date = ?, last_pray_delta = ? WHERE discord_user_id = ?')
+      .run(Math.floor(Date.now() / 1000), -2, user);
 
     const changed = interactionFor('pray');
     await handleCurse(changed, db);
@@ -317,14 +318,14 @@ describe('pray log records luck changes only', () => {
     expect(fieldValue(changed, 'Last Pray')).toContain('`-2 luck`');
     expect(changed.reply.mock.calls[0][0].ephemeral).toBeUndefined();
 
-    db.prepare('UPDATE users SET last_pray_delta = NULL WHERE id = ?').run(row.id);
+    db.prepare('UPDATE global_players SET last_pray_delta = NULL WHERE discord_user_id = ?').run(user);
     const unchanged = interactionFor('pray');
     await handleCurse(unchanged, db);
     expect(fieldNames(unchanged)).toEqual(['Current Luck', 'Next Window']);
   });
 
   it('/status shows the pray log only on a day the luck changed', async () => {
-    const row = getOrCreateUser(db, guild, user, 1000);
+    getOrCreateUser(db, guild, user, 1000);
 
     const fresh = interactionFor('status');
     await handleCurse(fresh, db);
@@ -332,8 +333,8 @@ describe('pray log records luck changes only', () => {
     expect(fresh.reply.mock.calls[0][0].ephemeral).toBeUndefined();
     expect(fieldValue(fresh, 'Daily Pray')).toContain('READY');
 
-    db.prepare('UPDATE users SET last_pray_date = ?, last_pray_delta = ? WHERE id = ?')
-      .run(Math.floor(Date.now() / 1000), 2, row.id);
+    db.prepare('UPDATE global_players SET last_pray_date = ?, last_pray_delta = ? WHERE discord_user_id = ?')
+      .run(Math.floor(Date.now() / 1000), 2, user);
     const prayed = interactionFor('status');
     await handleCurse(prayed, db);
     expect(fieldNames(prayed)).toEqual(['Chips', 'Luck', 'Curse', 'Daily Pray', 'Last Pray', 'Reset In']);

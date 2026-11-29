@@ -126,8 +126,10 @@ describe('roast command', () => {
     // Caller is already cursed, so roasting the owner only sends the roast.
     const mockDb = {
       prepare: vi.fn().mockReturnValue({
-        get: vi.fn().mockReturnValue({ 1: 1 }),
+        get: vi.fn().mockReturnValue({ is_cursed: 1 }),
+        run: vi.fn(),
       }),
+      transaction: vi.fn(fn => ({ immediate: () => fn() })),
     };
 
     await handleCommand({

@@ -10,23 +10,23 @@ CREATE TABLE IF NOT EXISTS guilds (
   created_at INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS users (
-  id TEXT PRIMARY KEY,
-  guild_id TEXT NOT NULL REFERENCES guilds(guild_id),
-  discord_user_id TEXT NOT NULL,
-  balance INTEGER NOT NULL CHECK(balance >= 0),
+CREATE TABLE IF NOT EXISTS global_players (
+  discord_user_id TEXT PRIMARY KEY,
   luck INTEGER NOT NULL DEFAULT 0 CHECK(luck BETWEEN -3 AND 3),
   is_cursed INTEGER NOT NULL DEFAULT 0,
   last_daily_claim_at INTEGER,
   last_pray_date INTEGER,
   last_pray_delta INTEGER,
-  created_at INTEGER NOT NULL,
-  UNIQUE(guild_id, discord_user_id)
+  created_at INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS global_curses (
-  discord_user_id TEXT PRIMARY KEY,
-  cursed_at INTEGER NOT NULL
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY,
+  guild_id TEXT NOT NULL REFERENCES guilds(guild_id),
+  discord_user_id TEXT NOT NULL,
+  balance INTEGER NOT NULL CHECK(balance >= 0),
+  created_at INTEGER NOT NULL,
+  UNIQUE(guild_id, discord_user_id)
 );
 
 CREATE TABLE IF NOT EXISTS chip_transactions (
@@ -174,11 +174,6 @@ export function openDatabase(dbPath = 'data/bot.db') {
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
   db.exec(SCHEMA_SQL);
-  // Ensure last_pray_delta exists on pre-existing databases.
-  const userCols = db.prepare('PRAGMA table_info(users)').all();
-  if (!userCols.some(c => c.name === 'last_pray_delta')) {
-    db.exec('ALTER TABLE users ADD COLUMN last_pray_delta INTEGER;');
-  }
   return db;
 }
 

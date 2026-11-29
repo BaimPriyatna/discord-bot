@@ -4,73 +4,16 @@ import { runImmediate, nowUnix } from '../../shared/database.js';
 const WIB_OFFSET_SEC = 7 * 60 * 60;
 const DAY_SEC = 24 * 60 * 60;
 
-/**
- * Curse a Discord user in every guild: record it globally, lock luck at -3 on
- * all existing accounts. New accounts inherit the curse in ensureUserAccountInTx.
- * @param {import('better-sqlite3').Database} db
- * @param {string} discordUserId
- */
-export function applyCurse(db, discordUserId) {
-  runImmediate(db, () => {
-    db.prepare('INSERT OR IGNORE INTO global_curses (discord_user_id, cursed_at) VALUES (?, ?)')
-      .run(discordUserId, nowUnix());
-    db.prepare('UPDATE users SET is_cursed = 1, luck = -3 WHERE discord_user_id = ?').run(discordUserId);
-  });
-}
-
-/**
- * Lift the curse everywhere. Luck is NOT changed; it stays -3 until the next
- * daily reset or a successful /pray.
- * @param {import('better-sqlite3').Database} db
- * @param {string} discordUserId
- */
-export function removeCurse(db, discordUserId) {
-  runImmediate(db, () => {
-    db.prepare('DELETE FROM global_curses WHERE discord_user_id = ?').run(discordUserId);
-    db.prepare('UPDATE users SET is_cursed = 0 WHERE discord_user_id = ?').run(discordUserId);
-  });
-}
-
-/**
- * Works for users who have no account in any guild yet.
- * @param {import('better-sqlite3').Database} db
- * @param {string} discordUserId
- * @returns {boolean}
- */
-export function isCursed(db, discordUserId) {
-  return Boolean(db.prepare('SELECT 1 FROM global_curses WHERE discord_user_id = ?').get(discordUserId));
-}
-
-/**
- * Get user data including luck and curse status
- * @param {import('better-sqlite3').Database} db
- * @param {string} guildId
- * @param {string} discordUserId
- * @returns {object|null}
- */
-export function getUserData(db, guildId, discordUserId) {
-  return db.prepare(`
-    SELECT id, discord_user_id, balance, luck, is_cursed, last_pray_date, last_pray_delta, last_daily_claim_at
-    FROM users
-    WHERE guild_id = ? AND discord_user_id = ?
-  `).get(guildId, discordUserId);
-}
-
-/** @returns {number} Integer in [-3, 3], uniformly distributed. */
-export function rollLuck() {
-  return randomInt(-3, 4);
-}
-
-// WIB is UTC+7 all year (no DST), so day boundaries are plain integer math and
-// do not depend on the server's timezone.
+// WIB is UTC+7 all year (no DST), so day boundaries are plain integer math
 function wibDayIndex(unixSec) {
   return Math.floor((unixSec + WIB_OFFSET_SEC) / DAY_SEC);
 }
 
 /**
- * Check if user can pray today (WIB calendar day)
+ * Pure check: has this last_pray_date timestamp already been used today (WIB)?
+ * Accepts null/undefined as "never prayed".
  * @param {number|null} lastPrayDate - Unix timestamp
- * @param {number} [now] - Unix timestamp
+ * @param {number} [now]
  * @returns {boolean}
  */
 export function canPrayToday(lastPrayDate, now = nowUnix()) {
@@ -79,48 +22,193 @@ export function canPrayToday(lastPrayDate, now = nowUnix()) {
 }
 
 /**
- * Update user's luck through prayer
+ * Ensure global player record exists
  * @param {import('better-sqlite3').Database} db
- * @param {string} userId - Internal user ID
- * @param {number} newLuck - New luck value (-3 to 3)
- * @returns {number} - The actual luck that was set
+ * @param {string} discordUserId
+ * @param {number} now
  */
-export function updateLuckViaPray(db, userId, newLuck) {
-  const now = nowUnix();
+function ensureGlobalPlayer(db, discordUserId, now = nowUnix()) {
+  const existing = db.prepare('SELECT discord_user_id FROM global_players WHERE discord_user_id = ?').get(discordUserId);
+  if (!existing) {
+    db.prepare(`
+      INSERT INTO global_players (discord_user_id, luck, is_cursed, last_daily_claim_at, last_pray_date, last_pray_delta, created_at)
+      VALUES (?, 0, 0, NULL, NULL, NULL, ?)
+    `).run(discordUserId, now);
+  }
+}
 
-  return runImmediate(db, () => {
-    const user = db.prepare('SELECT is_cursed, luck FROM users WHERE id = ?').get(userId);
+/**
+ * Get global player data (luck, curse, cooldowns)
+ * @param {import('better-sqlite3').Database} db
+ * @param {string} discordUserId
+ * @returns {object|null}
+ */
+export function getGlobalPlayerData(db, discordUserId) {
+  ensureGlobalPlayer(db, discordUserId);
+  return db.prepare(`
+    SELECT discord_user_id, luck, is_cursed, last_daily_claim_at, last_pray_date, last_pray_delta, created_at
+    FROM global_players
+    WHERE discord_user_id = ?
+  `).get(discordUserId);
+}
 
-    if (!user) return -3;
+/**
+ * Get user data for a specific guild (balance + global status)
+ * @param {import('better-sqlite3').Database} db
+ * @param {string} guildId
+ * @param {string} discordUserId
+ * @returns {object|null}
+ */
+export function getUserData(db, guildId, discordUserId) {
+  ensureGlobalPlayer(db, discordUserId);
+  
+  return db.prepare(`
+    SELECT 
+      u.id, 
+      u.discord_user_id, 
+      u.balance,
+      gp.luck,
+      gp.is_cursed,
+      gp.last_daily_claim_at,
+      gp.last_pray_date,
+      gp.last_pray_delta
+    FROM users u
+    JOIN global_players gp ON gp.discord_user_id = u.discord_user_id
+    WHERE u.guild_id = ? AND u.discord_user_id = ?
+  `).get(guildId, discordUserId);
+}
 
-    // If cursed, always force luck to -3
-    if (user.is_cursed) {
-      db.prepare('UPDATE users SET last_pray_date = ? WHERE id = ?').run(now, userId);
-      return -3;
-    }
-
-    const clampedLuck = Math.max(-3, Math.min(3, newLuck));
-    const delta = clampedLuck - user.luck;
-
-    db.prepare('UPDATE users SET luck = ?, last_pray_date = ?, last_pray_delta = ? WHERE id = ?')
-      .run(clampedLuck, now, delta === 0 ? null : delta, userId);
-
-    return clampedLuck;
+/**
+ * Apply curse globally (all servers)
+ * @param {import('better-sqlite3').Database} db
+ * @param {string} discordUserId
+ */
+export function applyCurse(db, discordUserId) {
+  runImmediate(db, () => {
+    ensureGlobalPlayer(db, discordUserId);
+    db.prepare('UPDATE global_players SET is_cursed = 1, luck = -3 WHERE discord_user_id = ?').run(discordUserId);
   });
 }
 
 /**
- * Randomize luck for all non-cursed users (daily reset); cursed users stay at -3
+ * Remove curse globally (all servers)
+ * @param {import('better-sqlite3').Database} db
+ * @param {string} discordUserId
+ */
+export function removeCurse(db, discordUserId) {
+  runImmediate(db, () => {
+    ensureGlobalPlayer(db, discordUserId);
+    db.prepare('UPDATE global_players SET is_cursed = 0 WHERE discord_user_id = ?').run(discordUserId);
+  });
+}
+
+/**
+ * Check if user is cursed (global)
+ * @param {import('better-sqlite3').Database} db
+ * @param {string} discordUserId
+ * @returns {boolean}
+ */
+export function isCursed(db, discordUserId) {
+  ensureGlobalPlayer(db, discordUserId);
+  const player = db.prepare('SELECT is_cursed FROM global_players WHERE discord_user_id = ?').get(discordUserId);
+  return Boolean(player?.is_cursed);
+}
+
+/** @returns {number} Integer in [-3, 3], uniformly distributed. */
+export function rollLuck() {
+  return randomInt(-3, 4);
+}
+
+/**
+ * Check if a user can pray today, querying global_players.
+ * Thin wrapper used by handler and scheduler.
+ * @param {import('better-sqlite3').Database} db
+ * @param {string} discordUserId
+ * @param {number} [now]
+ * @returns {boolean}
+ */
+export function canPrayTodayForUser(db, discordUserId, now = nowUnix()) {
+  ensureGlobalPlayer(db, discordUserId);
+  const player = db.prepare('SELECT last_pray_date FROM global_players WHERE discord_user_id = ?').get(discordUserId);
+  return canPrayToday(player?.last_pray_date ?? null, now);
+}
+
+/**
+ * Update user's luck through prayer - global effect
+ * @param {import('better-sqlite3').Database} db
+ * @param {string} discordUserId
+ * @param {number} newLuck
+ * @returns {{ok: boolean, actualLuck: number, previousLuck: number}}
+ */
+export function updateLuckViaPray(db, discordUserId, newLuck) {
+  const now = nowUnix();
+
+  return runImmediate(db, () => {
+    ensureGlobalPlayer(db, discordUserId);
+    
+    const player = db.prepare('SELECT luck, is_cursed FROM global_players WHERE discord_user_id = ?').get(discordUserId);
+
+    if (!player) return { ok: false, actualLuck: -3, previousLuck: 0 };
+
+    const previousLuck = player.luck;
+
+    // If cursed, don't change luck but record pray attempt
+    if (player.is_cursed) {
+      db.prepare('UPDATE global_players SET last_pray_date = ? WHERE discord_user_id = ?').run(now, discordUserId);
+      return { ok: true, actualLuck: -3, previousLuck };
+    }
+
+    const clampedLuck = Math.max(-3, Math.min(3, newLuck));
+    const delta = clampedLuck - previousLuck;
+
+    db.prepare('UPDATE global_players SET luck = ?, last_pray_date = ?, last_pray_delta = ? WHERE discord_user_id = ?')
+      .run(clampedLuck, now, delta === 0 ? null : delta, discordUserId);
+
+    return { ok: true, actualLuck: clampedLuck, previousLuck };
+  });
+}
+
+/**
+ * Randomize luck for all non-cursed users (daily reset) - global
  * @param {import('better-sqlite3').Database} db
  */
 export function randomizeLuckForAllUsers(db) {
   runImmediate(db, () => {
-    const users = db.prepare('SELECT id, is_cursed FROM users').all();
-    const setLuck = db.prepare('UPDATE users SET luck = ? WHERE id = ?');
+    const players = db.prepare('SELECT discord_user_id, is_cursed FROM global_players').all();
+    const setLuck = db.prepare('UPDATE global_players SET luck = ? WHERE discord_user_id = ?');
 
-    for (const user of users) {
-      setLuck.run(user.is_cursed ? -3 : rollLuck(), user.id);
+    for (const player of players) {
+      setLuck.run(player.is_cursed ? -3 : rollLuck(), player.discord_user_id);
     }
+  });
+}
+
+/**
+ * Check if user can claim daily reward today (WIB calendar day) - global check
+ * @param {import('better-sqlite3').Database} db
+ * @param {string} discordUserId
+ * @param {number} [now]
+ * @returns {boolean}
+ */
+export function canClaimDailyToday(db, discordUserId, now = nowUnix()) {
+  ensureGlobalPlayer(db, discordUserId);
+  const player = db.prepare('SELECT last_daily_claim_at FROM global_players WHERE discord_user_id = ?').get(discordUserId);
+  
+  if (!player || !player.last_daily_claim_at) return true;
+  
+  return wibDayIndex(player.last_daily_claim_at) !== wibDayIndex(now);
+}
+
+/**
+ * Update last daily claim timestamp - global
+ * @param {import('better-sqlite3').Database} db
+ * @param {string} discordUserId
+ * @param {number} [now]
+ */
+export function updateDailyClaim(db, discordUserId, now = nowUnix()) {
+  runImmediate(db, () => {
+    ensureGlobalPlayer(db, discordUserId);
+    db.prepare('UPDATE global_players SET last_daily_claim_at = ? WHERE discord_user_id = ?').run(now, discordUserId);
   });
 }
 
@@ -144,7 +232,7 @@ export function getLuckClassification(luck) {
 
 /**
  * Next midnight WIB (00:00 UTC+7) as a Unix timestamp
- * @param {number} [now] - Unix timestamp
+ * @param {number} [now]
  * @returns {number}
  */
 export function getNextMidnightWIB(now = nowUnix()) {
@@ -153,7 +241,7 @@ export function getNextMidnightWIB(now = nowUnix()) {
 
 /**
  * Time until next midnight WIB, formatted like "5h 12m"
- * @param {number} [now] - Unix timestamp
+ * @param {number} [now]
  * @returns {string}
  */
 export function getTimeUntilMidnightWIB(now = nowUnix()) {
