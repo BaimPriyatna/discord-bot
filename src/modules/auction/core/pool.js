@@ -1,0 +1,126 @@
+import { AUCTION_CONFIG } from './config.js';
+
+export const RARITIES = Object.freeze(['common', 'uncommon', 'rare', 'epic', 'legendary', 'mythic']);
+
+export const RARITY_BASE_VALUE = Object.freeze({
+  common: 8,
+  uncommon: 18,
+  rare: 40,
+  epic: 90,
+  legendary: 200,
+  mythic: 450,
+});
+
+const VARIANTS = [
+  { suffix: 'a', factor: 0.9 },
+  { suffix: 'b', factor: 1.1 },
+];
+
+export const sizeKey = (w, h) => `${w}x${h}`;
+
+/**
+ * Placeholder item pool: every footprint (1..maxSide x 1..maxSide) x every rarity x 2 variants.
+ * Value is fixed per definition and driven by rarity only. Replace with authored definitions
+ * later; the engine only relies on the shape returned here.
+ */
+export function buildPlaceholderPool(maxSide = AUCTION_CONFIG.grid.maxItemSide) {
+  const definitions = [];
+  const byId = new Map();
+  const bySize = new Map();
+
+  for (let w = 1; w <= maxSide; w++) {
+    for (let h = 1; h <= maxSide; h++) {
+      const rarityMap = new Map();
+      bySize.set(sizeKey(w, h), rarityMap);
+
+      for (const rarity of RARITIES) {
+        const list = [];
+        for (const { suffix, factor } of VARIANTS) {
+          const id = `${rarity}_${sizeKey(w, h)}_${suffix}`;
+          const def = Object.freeze({
+            id,
+            name: `${rarity[0].toUpperCase()}${rarity.slice(1)} Relic ${w}×${h}${suffix.toUpperCase()}`,
+            image: `items/images/${id}.png`,
+            value: Math.round(RARITY_BASE_VALUE[rarity] * factor),
+            rarity,
+            width: w,
+            height: h,
+            renderMode: 'image',
+          });
+          definitions.push(def);
+          byId.set(id, def);
+          list.push(def);
+        }
+        rarityMap.set(rarity, list);
+      }
+    }
+  }
+
+  return { definitions, byId, bySize, maxSide };
+}
+
+/** Every footprint must offer at least 2 rarities so Luck can swap within a footprint. */
+export function validatePool(pool) {
+  const errors = [];
+  for (let w = 1; w <= pool.maxSide; w++) {
+    for (let h = 1; h <= pool.maxSide; h++) {
+      const rarityMap = pool.bySize.get(sizeKey(w, h));
+      const available = rarityMap ? [...rarityMap.values()].filter(list => list.length > 0).length : 0;
+      if (available < 2) errors.push(`footprint ${sizeKey(w, h)} has ${available} rarities (need >= 2)`);
+    }
+  }
+  return errors;
+}
+
+/**
+ * Rarity weights and mean value per (tier, footprint), derived from the pool and config.
+ * This is "public knowledge" about the pool distribution: bots and the early-win reserve use it,
+ * never the identity of hidden items.
+ */
+export function createPoolStats(pool, config) {
+  const weightCache = new Map();
+  const meanCache = new Map();
+  const maxArea = config.grid.maxItemSide ** 2;
+  const refArea = config.board.biasReferenceArea;
+
+  function weights(tier, w, h) {
+    const key = `${tier}:${sizeKey(w, h)}`;
+    if (weightCache.has(key)) return weightCache.get(key);
+
+    const base = config.tiers[tier].rarityWeights;
+    const scale = (w * h - refArea) / (maxArea - refArea);
+    const raw = RARITIES.map((rarity, i) => {
+      const bias = Math.exp(config.board.sizeRarityBias * scale * (i - 2.5) / 2.5);
+      return (base[rarity] ?? 0) * bias;
+    });
+    const total = raw.reduce((s, x) => s + x, 0);
+    const normalized = raw.map(x => x / total);
+    weightCache.set(key, normalized);
+    return normalized;
+  }
+
+  function mean(tier, w, h) {
+    const key = `${tier}:${sizeKey(w, h)}`;
+    if (meanCache.has(key)) return meanCache.get(key);
+
+    const p = weights(tier, w, h);
+    const rarityMap = pool.bySize.get(sizeKey(w, h));
+    let total = 0;
+    RARITIES.forEach((rarity, i) => {
+      const defs = rarityMap.get(rarity);
+      const avg = defs.reduce((s, d) => s + d.value, 0) / defs.length;
+      total += p[i] * avg;
+    });
+    meanCache.set(key, total);
+    return total;
+  }
+
+  /** Corrects the pool mean for boards rejected by the value band / max-share rules. */
+  const calibration = tier => config.tiers[tier].valueCalibration ?? 1;
+
+  return { weights, mean, calibration };
+}
+
+export function createAuctionContext(config = AUCTION_CONFIG, pool = buildPlaceholderPool(config.grid.maxItemSide)) {
+  return { config, pool, stats: createPoolStats(pool, config) };
+}
