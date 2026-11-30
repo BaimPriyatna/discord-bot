@@ -1,4 +1,4 @@
-import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } from 'discord.js';
+import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, AttachmentBuilder } from 'discord.js';
 import { BOT_ROSTER } from './core/bots.js';
 import { renderBoardGrid, renderLegend } from './text-board.js';
 
@@ -21,8 +21,17 @@ function buttons(...defs) {
   );
 }
 
-function boardBlock(board) {
-  return `\`\`\`\n${renderBoardGrid(board)}\n\`\`\`\n\`\`\`\n${renderLegend(board)}\n\`\`\``;
+/** With a rendered image only the legend is text; without one the ASCII grid is the fallback. */
+function boardBlock(board, withImage) {
+  const legend = `\`\`\`\n${renderLegend(board)}\n\`\`\``;
+  return withImage ? legend : `\`\`\`\n${renderBoardGrid(board)}\n\`\`\`\n${legend}`;
+}
+
+/** Attach the rendered board (as board.png) and point the embed image at it. */
+function withBoardImage(payload, embed, boardImage) {
+  if (!boardImage) return payload;
+  embed.setImage('attachment://board.png');
+  return { ...payload, files: [new AttachmentBuilder(boardImage.buffer, { name: 'board.png' })] };
 }
 
 export function buildLobbyPayload(view) {
@@ -50,7 +59,7 @@ export function buildLobbyPayload(view) {
   };
 }
 
-export function buildActivePayload(view) {
+export function buildActivePayload(view, { boardImage = null } = {}) {
   const { auction: a, tierConfig: t } = view;
   const bidding = view.stage === 'bidding';
   const hidden = a.board.items.filter(i => !i.revealed).length;
@@ -62,7 +71,7 @@ export function buildActivePayload(view) {
   const embed = new EmbedBuilder()
     .setColor(COLORS.active)
     .setTitle(`Auction · ${cap(view.tier)} Room`)
-    .setDescription(`${header}\n${boardBlock(a.board)}`)
+    .setDescription(`${header}\n${boardBlock(a.board, Boolean(boardImage))}`)
     .addFields(
       { name: 'Revealed value', value: `\`${num(a.revealedValue)}\``, inline: true },
       { name: 'Still hidden', value: `\`${hidden}\` items`, inline: true },
@@ -71,16 +80,16 @@ export function buildActivePayload(view) {
     )
     .setFooter({ text: 'Bids stay hidden until the auction ends. Items still hidden at the end are unveiled after bidding.' });
 
-  return {
+  return withBoardImage({
     embeds: [embed],
     components: [buttons(
       { id: `auction:bid:${view.id}`, label: 'Place Bid', style: ButtonStyle.Primary, disabled: !bidding },
       { id: `auction:mine:${view.id}`, label: 'My Status' },
     )],
-  };
+  }, embed, boardImage);
 }
 
-export function buildSettledPayload(view) {
+export function buildSettledPayload(view, { boardImage = null } = {}) {
   const { auction: a } = view;
   const r = a.result;
   const winnerSeat = r.winner ? a.seats.find(s => s.id === r.winner.seatId) : null;
@@ -121,10 +130,10 @@ export function buildSettledPayload(view) {
   const embed = new EmbedBuilder()
     .setColor(COLORS.settled)
     .setTitle(`Auction settled · ${cap(view.tier)} Room`)
-    .setDescription(`${outcome}\n${ended}\n${boardBlock(a.board)}`)
+    .setDescription(`${outcome}\n${ended}\n${boardBlock(a.board, Boolean(boardImage))}`)
     .addFields(fields);
 
-  return { embeds: [embed], components: [] };
+  return withBoardImage({ embeds: [embed], components: [] }, embed, boardImage);
 }
 
 export function buildCancelledPayload(view) {
@@ -135,9 +144,10 @@ export function buildCancelledPayload(view) {
   return { embeds: [embed], components: [] };
 }
 
-export function buildPayload(view) {
+/** `boardImage` = { buffer } from the board renderer; omit it to get the text board. */
+export function buildPayload(view, options = {}) {
   if (view.status === 'cancelled') return buildCancelledPayload(view);
   if (view.kind === 'lobby') return buildLobbyPayload(view);
-  if (view.status === 'settled') return buildSettledPayload(view);
-  return buildActivePayload(view);
+  if (view.status === 'settled') return buildSettledPayload(view, options);
+  return buildActivePayload(view, options);
 }

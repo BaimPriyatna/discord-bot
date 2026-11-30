@@ -62,6 +62,9 @@ export const AUCTION_CONFIG = {
   bots: { luckRange: [-3, 3], bankrollMultiple: [0.8, 1.6], noiseDecay: 0.6 },
 
   stash: { sellRate: 1.0, pageSize: 20 },
+
+  // Board image. Asset paths are relative to the asset directory (AUCTION_ASSET_DIR or ./assets).
+  render: { tileGap: 3, tagScale: 3, itemPadding: 8, badgeSize: 44 },
 };
 
 function isPlainObject(v) {

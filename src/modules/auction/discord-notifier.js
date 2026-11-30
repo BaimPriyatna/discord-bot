@@ -2,15 +2,29 @@ import { setMessageId } from './persistence.js';
 import { buildPayload } from './messages.js';
 
 const UNKNOWN_MESSAGE = 10008;
+const TERMINAL = new Set(['settled', 'cancelled']);
 
 /**
  * Keeps one public message per auction up to date by EDITING it (never spamming new ones).
  * Edits for one auction are serialized. If the message was deleted, a replacement is posted and
  * its id stored. The very first lobby message is created by the /auction reply itself, so a
  * `lobby` event without a message id is ignored.
+ *
+ * With a `boardRenderer` the board is attached as board.png (the renderer only redraws when the
+ * visual state changed); if rendering fails or is unavailable the text board is used instead.
  */
-export function createDiscordNotifier({ client, db, getRunner }) {
+export function createDiscordNotifier({ client, db, getRunner, boardRenderer = null }) {
   const chains = new Map();
+
+  async function renderImage(view) {
+    if (!boardRenderer || view.kind !== 'auction' || view.status === 'cancelled') return null;
+    try {
+      return await boardRenderer.render(view);
+    } catch (err) {
+      console.error(`[auction] board render failed for ${view.id}, using the text board:`, err);
+      return null;
+    }
+  }
 
   async function render(id, event) {
     const view = getRunner().getView(id, null);
@@ -20,11 +34,12 @@ export function createDiscordNotifier({ client, db, getRunner }) {
     const channel = await client.channels.fetch(view.channelId).catch(() => null);
     if (!channel || !channel.messages) return;
 
-    const payload = buildPayload(view);
+    const payload = buildPayload(view, { boardImage: await renderImage(view) });
 
     if (view.messageId) {
       try {
-        await channel.messages.edit(view.messageId, payload);
+        // `attachments: []` replaces the previous board.png instead of piling attachments up
+        await channel.messages.edit(view.messageId, { ...payload, attachments: [] });
         return;
       } catch (err) {
         if (err?.code !== UNKNOWN_MESSAGE) throw err;
@@ -40,7 +55,10 @@ export function createDiscordNotifier({ client, db, getRunner }) {
       const previous = chains.get(id) ?? Promise.resolve();
       const next = previous
         .then(() => render(id, event))
-        .catch(err => console.error(`[auction] could not update message for ${id}:`, err));
+        .catch(err => console.error(`[auction] could not update message for ${id}:`, err))
+        .finally(() => {
+          if (boardRenderer && TERMINAL.has(getRunner().getView(id, null)?.status)) boardRenderer.forget(id);
+        });
       chains.set(id, next);
       return next;
     },

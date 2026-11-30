@@ -8,12 +8,15 @@
     "migrate:curse-luck": "node scripts/migrate-add-curse-luck.js",
     "migrate:global-players": "node scripts/migrate-global-players.js",
     "simulate:auction": "node scripts/simulate-auction.js",
+    "preview:auction": "node scripts/preview-auction-board.js",
+    "check:auction-assets": "node scripts/check-auction-assets.js",
     "generate:cards": "node scripts/generate-cards.js",
     "generate:emojis": "node scripts/generate-emojis.js",
     "generate:buckshot-emojis": "node scripts/generate-buckshot-emojis.js",
     "upload:emojis": "node scripts/upload-emojis.js"
   },
   "dependencies": {
+    "@napi-rs/canvas": "^1.2.1",
     "@pokertools/evaluator": "^2.1.2",
     "better-sqlite3": "^13.2.0",
     "discord.js": "^14.28.1",

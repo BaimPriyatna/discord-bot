@@ -5,6 +5,7 @@ import { AUCTION_CONFIG } from './core/config.js';
 import { createAuctionContext } from './core/pool.js';
 import { createAuctionRunner } from './runner.js';
 import { createDiscordNotifier } from './discord-notifier.js';
+import { createBoardRenderer } from './renderer/board-renderer.js';
 import { buildPayload } from './messages.js';
 import { setMessageId } from './persistence.js';
 import { parseWholeNumber } from '../../shared/numbers.js';
@@ -39,7 +40,9 @@ export function __setRunner(instance) {
 function ensureRunner(client, db) {
   if (!runner) {
     const ctx = createAuctionContext();
-    const notifier = createDiscordNotifier({ client, db, getRunner: () => runner });
+    const notifier = createDiscordNotifier({
+      client, db, getRunner: () => runner, boardRenderer: createBoardRenderer({ ctx }),
+    });
     runner = createAuctionRunner({ db, ctx, notifier });
   }
   return runner;
