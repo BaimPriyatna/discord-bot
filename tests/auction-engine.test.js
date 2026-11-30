@@ -254,6 +254,8 @@ describe('information hiding', () => {
     expect(view.result.bids).toHaveLength(6);
     expect(view.board.items.every(i => i.revealed)).toBe(true);
     expect(view.result.items).toHaveLength(state.board.items.length);
+    expect(Array.isArray(view.result.swaps)).toBe(true);
+    for (const sw of view.result.swaps) expect(Object.keys(sw).sort()).toEqual(['from', 'idx', 'to']);
   });
 });
 

@@ -89,17 +89,26 @@ export function placeBid(ctx, state, seatId, amount) {
   return { ok: true, seq: seat.bidSeq, delta, amount };
 }
 
+/** Compute (once) and place one bot's bid for the current round. Returns null if it does not raise. */
+export function placeBotBid(ctx, state, seatId, rng, snapshot = buildPublicSnapshot(state, ctx.pool)) {
+  const seat = state.seats.find(s => s.id === seatId && s.kind === 'bot');
+  if (!seat) return null;
+
+  const amount = decideBotBid(ctx, seat, snapshot, rng);
+  if (amount <= seat.bid) return null;
+
+  const res = placeBid(ctx, state, seat.id, amount);
+  return res.ok ? { seatId: seat.id, ...res } : null;
+}
+
 /** Compute (once) and place every bot's bid for the current round, in random order. */
 export function runBotBids(ctx, state, rng) {
   const snapshot = buildPublicSnapshot(state, ctx.pool);
   const placed = [];
 
   for (const seat of rng.shuffle(state.seats.filter(s => s.kind === 'bot'))) {
-    const amount = decideBotBid(ctx, seat, snapshot, rng);
-    if (amount > seat.bid) {
-      const res = placeBid(ctx, state, seat.id, amount);
-      if (res.ok) placed.push({ seatId: seat.id, ...res });
-    }
+    const res = placeBotBid(ctx, state, seat.id, rng, snapshot);
+    if (res) placed.push(res);
   }
   return placed;
 }
@@ -224,6 +233,7 @@ export function getPublicView(ctx, state, viewerId) {
     view.result = {
       outcome: r.outcome, reason: r.reason, round: r.round, winner: r.winner,
       totalValue: r.totalValue, bids: r.bids,
+      swaps: r.swaps.map(sw => ({ idx: sw.idx, from: pool.byId.get(sw.from).name, to: pool.byId.get(sw.to).name })),
       items: r.items.map(it => {
         const def = pool.byId.get(it.itemId);
         return { idx: it.idx, id: def.id, name: def.name, rarity: def.rarity, value: def.value };

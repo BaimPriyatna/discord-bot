@@ -60,6 +60,8 @@ export const AUCTION_CONFIG = {
   luck: { chancePerPoint: 0.04, maxSwaps: 2, valueSlope: 0.5 },
 
   bots: { luckRange: [-3, 3], bankrollMultiple: [0.8, 1.6], noiseDecay: 0.6 },
+
+  stash: { sellRate: 1.0, pageSize: 20 },
 };
 
 function isPlainObject(v) {

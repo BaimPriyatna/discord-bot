@@ -21,27 +21,32 @@ function findUser(db, guildId, discordUserId) {
     .get(guildId, discordUserId) ?? null;
 }
 
-/** Hold the difference of a new or raised bid. Idempotent per (auction, user, bidSeq). */
-export function holdBid(db, { guildId, discordUserId, auctionId, bidSeq, delta, now = nowUnix() }) {
+/**
+ * Hold the difference of a new or raised bid inside the current transaction.
+ * Idempotent per (auction, user, bidSeq); refused once the auction is settled.
+ */
+export function holdBidInTx(db, { guildId, discordUserId, auctionId, bidSeq, delta, now = nowUnix() }) {
   if (!Number.isInteger(delta) || delta <= 0) return { ok: false, error: 'Invalid bid amount.' };
 
-  return runImmediate(db, () => {
-    // A stale bid arriving after settlement would hold chips that nothing ever refunds.
-    if (getAuctionSettlement(db, auctionId)) return { ok: false, error: 'Auction already settled.' };
+  // A stale bid arriving after settlement would hold chips that nothing ever refunds.
+  if (getAuctionSettlement(db, auctionId)) return { ok: false, error: 'Auction already settled.' };
 
-    const user = findUser(db, guildId, discordUserId);
-    if (!user) return { ok: false, error: 'Account not found.' };
+  const user = findUser(db, guildId, discordUserId);
+  if (!user) return { ok: false, error: 'Account not found.' };
 
-    return applyAccountDeltaInTx(db, {
-      guildId,
-      userId: user.id,
-      type: TX_TYPE.AUCTION_BID_HOLD,
-      delta: -delta,
-      tableId: auctionId,
-      idempotencyKey: holdKey(auctionId, discordUserId, bidSeq),
-      now,
-    });
+  return applyAccountDeltaInTx(db, {
+    guildId,
+    userId: user.id,
+    type: TX_TYPE.AUCTION_BID_HOLD,
+    delta: -delta,
+    tableId: auctionId,
+    idempotencyKey: holdKey(auctionId, discordUserId, bidSeq),
+    now,
   });
+}
+
+export function holdBid(db, args) {
+  return runImmediate(db, () => holdBidInTx(db, args));
 }
 
 /** Total chips currently held for a user in an auction (sum of hold rows). */
@@ -86,8 +91,8 @@ function refundInTx(db, { guildId, auctionId, userId, discordUserId, amount, now
  *  - HOLD_MISMATCH: engine payment/refund differs from what the ledger actually holds
  *  - UNACCOUNTED_HOLD: someone has holds the engine result neither paid nor refunded
  */
-export function settleAuction(db, { auctionId, guildId, result, now = nowUnix() }) {
-  return runImmediate(db, () => {
+export function settleAuctionInTx(db, { auctionId, guildId, result, now = nowUnix() }) {
+  {
     if (getAuctionSettlement(db, auctionId)) {
       return { ok: false, duplicate: true, error: 'Auction already settled.' };
     }
@@ -127,15 +132,19 @@ export function settleAuction(db, { auctionId, guildId, result, now = nowUnix() 
       .run(auctionId, guildId, result.outcome, now);
 
     return { ok: true, paid, refunded, awarded: result.award };
-  });
+  }
+}
+
+export function settleAuction(db, args) {
+  return runImmediate(db, () => settleAuctionInTx(db, args));
 }
 
 /**
  * Abort an auction that cannot be resumed (lost state, cancelled lobby, unrecoverable restart):
  * refund every hold in full and mark it settled as `cancelled`. Idempotent.
  */
-export function cancelAuction(db, { auctionId, guildId, now = nowUnix() }) {
-  return runImmediate(db, () => {
+export function cancelAuctionInTx(db, { auctionId, guildId, now = nowUnix() }) {
+  {
     if (getAuctionSettlement(db, auctionId)) {
       return { ok: false, duplicate: true, error: 'Auction already settled.' };
     }
@@ -152,5 +161,9 @@ export function cancelAuction(db, { auctionId, guildId, now = nowUnix() }) {
       .run(auctionId, guildId, 'cancelled', now);
 
     return { ok: true, refunded };
-  });
+  }
+}
+
+export function cancelAuction(db, args) {
+  return runImmediate(db, () => cancelAuctionInTx(db, args));
 }

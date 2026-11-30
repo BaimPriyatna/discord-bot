@@ -58,6 +58,36 @@ CREATE TABLE IF NOT EXISTS auction_settlements (
   settled_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS auctions (
+  id TEXT PRIMARY KEY,
+  guild_id TEXT NOT NULL REFERENCES guilds(guild_id),
+  channel_id TEXT NOT NULL,
+  message_id TEXT,
+  creator_discord_id TEXT NOT NULL,
+  tier TEXT NOT NULL,
+  status TEXT NOT NULL,
+  stage TEXT NOT NULL,
+  round INTEGER NOT NULL DEFAULT 0,
+  deadline_at_ms INTEGER,
+  state_json TEXT,
+  state_version INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_one_open_auction_per_channel
+ON auctions(channel_id)
+WHERE status IN ('lobby', 'active');
+
+CREATE TABLE IF NOT EXISTS auction_players (
+  auction_id TEXT NOT NULL REFERENCES auctions(id),
+  discord_user_id TEXT NOT NULL,
+  display_name TEXT NOT NULL,
+  luck INTEGER NOT NULL,
+  joined_at INTEGER NOT NULL,
+  PRIMARY KEY (auction_id, discord_user_id)
+);
+
 CREATE TABLE IF NOT EXISTS tables (
   id TEXT PRIMARY KEY,
   guild_id TEXT NOT NULL REFERENCES guilds(guild_id),

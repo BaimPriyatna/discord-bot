@@ -1,0 +1,143 @@
+import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } from 'discord.js';
+import { BOT_ROSTER } from './core/bots.js';
+import { renderBoardGrid, renderLegend } from './text-board.js';
+
+const COLORS = { lobby: 0x5865f2, active: 0xf1c40f, settled: 0x2ecc71, cancelled: 0x95a5a6 };
+
+const cap = s => s[0].toUpperCase() + s.slice(1);
+const num = n => Number(n).toLocaleString('en-US');
+const unix = ms => Math.floor(ms / 1000);
+const rel = ms => `<t:${unix(ms)}:R>`;
+const seatLabel = seat => (seat.kind === 'human' ? `<@${seat.id}>` : `${seat.name} [BOT]`);
+const quoteOf = name => BOT_ROSTER.find(b => b.name === name)?.quotes;
+
+function buttons(...defs) {
+  return new ActionRowBuilder().addComponents(
+    defs.map(d => new ButtonBuilder()
+      .setCustomId(d.id)
+      .setLabel(d.label)
+      .setStyle(d.style ?? ButtonStyle.Secondary)
+      .setDisabled(Boolean(d.disabled)))
+  );
+}
+
+function boardBlock(board) {
+  return `\`\`\`\n${renderBoardGrid(board)}\n\`\`\`\n\`\`\`\n${renderLegend(board)}\n\`\`\``;
+}
+
+export function buildLobbyPayload(view) {
+  const { tierConfig: t } = view;
+  const embed = new EmbedBuilder()
+    .setColor(COLORS.lobby)
+    .setTitle(`Auction · ${cap(view.tier)} Room`)
+    .setDescription(
+      'Hidden bids, five rounds, one winner takes the whole board.\n' +
+      `Join window closes ${rel(view.deadlineMs)}.`
+    )
+    .addFields(
+      { name: `Players (${view.players.length}/${view.seats})`, value: view.players.map(p => `<@${p.discord_user_id}>`).join('\n') },
+      { name: 'Stakes', value: `Opening bid \`${num(t.openingBid)}\` · min raise \`${num(t.minRaiseIncrement)}\``, inline: true },
+      { name: 'Board value', value: `\`${num(t.valueBand[0])} – ${num(t.valueBand[1])}\``, inline: true },
+    )
+    .setFooter({ text: 'Empty seats are filled by bots. Your Luck is private.' });
+
+  return {
+    embeds: [embed],
+    components: [buttons(
+      { id: `auction:join:${view.id}`, label: 'Join', style: ButtonStyle.Success },
+      { id: `auction:start:${view.id}`, label: 'Start now' },
+    )],
+  };
+}
+
+export function buildActivePayload(view) {
+  const { auction: a, tierConfig: t } = view;
+  const bidding = view.stage === 'bidding';
+  const hidden = a.board.items.filter(i => !i.revealed).length;
+
+  const header = bidding
+    ? `**Round ${view.round}/${view.totalRounds}** · bidding closes ${rel(view.deadlineMs)}`
+    : `**Round ${view.round + 1}/${view.totalRounds}** · reveal ${rel(view.deadlineMs)}`;
+
+  const embed = new EmbedBuilder()
+    .setColor(COLORS.active)
+    .setTitle(`Auction · ${cap(view.tier)} Room`)
+    .setDescription(`${header}\n${boardBlock(a.board)}`)
+    .addFields(
+      { name: 'Revealed value', value: `\`${num(a.revealedValue)}\``, inline: true },
+      { name: 'Still hidden', value: `\`${hidden}\` items`, inline: true },
+      { name: 'Stakes', value: `Open \`${num(t.openingBid)}\` · raise \`+${num(t.minRaiseIncrement)}\``, inline: true },
+      { name: 'Seats', value: a.seats.map(seatLabel).join('\n') },
+    )
+    .setFooter({ text: 'Bids stay hidden until the auction ends. Items still hidden at the end are unveiled after bidding.' });
+
+  return {
+    embeds: [embed],
+    components: [buttons(
+      { id: `auction:bid:${view.id}`, label: 'Place Bid', style: ButtonStyle.Primary, disabled: !bidding },
+      { id: `auction:mine:${view.id}`, label: 'My Status' },
+    )],
+  };
+}
+
+export function buildSettledPayload(view) {
+  const { auction: a } = view;
+  const r = a.result;
+  const winnerSeat = r.winner ? a.seats.find(s => s.id === r.winner.seatId) : null;
+
+  let outcome;
+  if (!r.winner) outcome = 'No valid bids. Nothing was sold.';
+  else if (r.winner.kind === 'human') {
+    outcome = `${seatLabel(winnerSeat)} won for \`${num(r.winner.price)}\` chips. All ${r.items.length} items were added to their \`/stash\`.`;
+  } else {
+    const quote = quoteOf(r.winner.name)?.win;
+    outcome = `${seatLabel(winnerSeat)} won for \`${num(r.winner.price)}\` chips. The items vanished with the bot.${quote ? `\n> *${quote}*` : ''}`;
+  }
+
+  const ended = r.reason === 'early_win'
+    ? `Ended early in round ${r.round} (early win).`
+    : 'Went the full five rounds.';
+
+  const bids = [...r.bids]
+    .filter(b => b.amount > 0)
+    .sort((x, y) => y.amount - x.amount || x.seq - y.seq)
+    .map((b, i) => {
+      const seat = a.seats.find(s => s.id === b.seatId);
+      return `${i + 1}. ${seatLabel(seat)} — \`${num(b.amount)}\`${r.winner?.seatId === b.seatId ? ' ✓' : ''}`;
+    });
+
+  const fields = [
+    { name: 'Board value', value: `\`${num(r.totalValue)}\``, inline: true },
+    { name: 'Result', value: r.winner ? `\`${num(r.totalValue - r.winner.price)}\` vs price` : '—', inline: true },
+    { name: 'Bids', value: bids.length ? bids.join('\n') : 'None' },
+  ];
+  if (r.swaps.length > 0) {
+    fields.push({
+      name: 'Final Unveil',
+      value: r.swaps.map(sw => `${sw.from} → **${sw.to}**`).join('\n'),
+    });
+  }
+
+  const embed = new EmbedBuilder()
+    .setColor(COLORS.settled)
+    .setTitle(`Auction settled · ${cap(view.tier)} Room`)
+    .setDescription(`${outcome}\n${ended}\n${boardBlock(a.board)}`)
+    .addFields(fields);
+
+  return { embeds: [embed], components: [] };
+}
+
+export function buildCancelledPayload(view) {
+  const embed = new EmbedBuilder()
+    .setColor(COLORS.cancelled)
+    .setTitle(`Auction cancelled · ${cap(view.tier)} Room`)
+    .setDescription('This auction was cancelled. Every bid held for it has been refunded.');
+  return { embeds: [embed], components: [] };
+}
+
+export function buildPayload(view) {
+  if (view.status === 'cancelled') return buildCancelledPayload(view);
+  if (view.kind === 'lobby') return buildLobbyPayload(view);
+  if (view.status === 'settled') return buildSettledPayload(view);
+  return buildActivePayload(view);
+}
