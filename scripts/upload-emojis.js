@@ -9,6 +9,7 @@ const ROOT = process.cwd();
 const ASSET_DIRS = {
   cards: { dir: path.join(ROOT, 'assets', 'cards'), prefix: '' },
   emojis: { dir: path.join(ROOT, 'assets', 'emojis'), prefix: '' },
+  auction: { dir: path.join(ROOT, 'assets', 'auction', 'emojis'), prefix: '' },
   rarity: { dir: path.join(ROOT, 'assets', 'rarity'), prefix: 'rarity_' },
   items: { dir: path.join(ROOT, 'assets', 'items', 'emojis'), prefix: 'item_' },
 };
@@ -28,7 +29,7 @@ function parseArgs(argv) {
 
 function collectEmojiFiles(only, names) {
   const dirs = only && ASSET_DIRS[only] ? [ASSET_DIRS[only]] : Object.values(ASSET_DIRS);
-  const files = [];
+  const byName = new Map();
 
   for (const { dir, prefix } of dirs) {
     if (!fs.existsSync(dir)) continue;
@@ -41,15 +42,13 @@ function collectEmojiFiles(only, names) {
         console.warn(`[skip] Invalid Discord emoji name: ${entry}`);
         continue;
       }
-      files.push({
-        name,
-        ext,
-        animated: ext === '.gif',
-        filePath: path.join(dir, entry),
-      });
+      // rarity/ and items/emojis/ ship both a .png and a .gif for some names; an emoji name can
+      // exist only once, so the animated version wins.
+      if (byName.get(name)?.animated && ext !== '.gif') continue;
+      byName.set(name, { name, ext, animated: ext === '.gif', filePath: path.join(dir, entry) });
     }
   }
-  return files;
+  return [...byName.values()];
 }
 
 function toDataUri(filePath, ext) {
@@ -67,7 +66,7 @@ async function main() {
   const files = collectEmojiFiles(only, names);
 
   if (files.length === 0) {
-    console.log('No emoji assets found in assets/cards, assets/emojis, assets/rarity or assets/items/emojis.');
+    console.log('No emoji assets found in assets/cards, emojis, auction/emojis, rarity or items/emojis.');
     return;
   }
 
