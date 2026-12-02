@@ -45,9 +45,14 @@ aspect ratio. Use `renderMode: 'emoji'` only for a 1 × 1 emoji asset.
 
 Rules:
 
-- PNG, transparent background, no baked-in rarity badge, text, frame, or grid.
-- Keep the subject inside roughly 8 px from every edge; the renderer supplies panel colour,
-  border, badge, and item index.
+- PNG. Keep the subject inside roughly 8 px from every edge.
+- **Non-secret items (common → mythic):** include the rarity-coloured panel background and
+  inner border in the PNG itself — this is the established pipeline and matches existing assets.
+  Do not add a rarity badge, text, or index number; the renderer adds those on top.
+- **Secret items:** export PNG with a fully transparent background — no panel, no border. The
+  engine renders the crystal gradient background and the multi-colour crystal border at runtime,
+  so baking either into the PNG would look wrong. Supply only the item artwork on a transparent
+  canvas.
 - Export at the exact dimensions above. Larger source art is fine, but export a final PNG at the
   target dimensions.
 - Every footprint needs at least two rarities in the item pool so Final Unveil swaps remain valid.
