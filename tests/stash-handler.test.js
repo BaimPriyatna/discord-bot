@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { MessageFlags } from 'discord.js';
 import { openDatabase, runImmediate } from '../src/shared/database.js';
+import { setEmojiMap } from '../src/shared/emojis.js';
 import { getOrCreateUser } from '../src/shared/transactions.js';
 import { addItemsInTx, getStash } from '../src/modules/stash/database.js';
 import * as stash from '../src/modules/stash/handler.js';
@@ -43,16 +44,19 @@ describe('/stash', () => {
     expect(find(payload, `stash:sellmenu:0:id`).disabled).toBe(true);
   });
 
-  it('lists stacks like the weapons layout: id, badge, name, quantity, value', () => {
+  it('lists each stack as rarity badge, item icon, name, price and quantity — no id, no totals', () => {
+    setEmojiMap({ rarity_epic: '<:rarity_epic:1>', item_epic_2x2_a: '<:item_epic_2x2_a:2>', chip: '<:chip:3>' });
     give([{ itemId: 'epic_2x2_a', quantity: 3 }, { itemId: 'common_1x1_a', quantity: 2 }]);
     db.prepare('UPDATE stash_items SET reserved = 2 WHERE user_id = ? AND item_id = ?').run(user.id, 'common_1x1_a');
 
     const payload = stash.buildStashPayload(getStash(db, user.id), { owner: '<@1>' });
     const body = allText(payload);
     expect(body).toContain("<@1>'s Stash");
-    expect(body).toContain('`common_1x1_a`');
-    expect(body).toContain('×3');
-    expect(body).toContain('🔒2');
+    expect(body).toContain('<:rarity_epic:1> <:item_epic_2x2_a:2> **Epic Relic 2×2A** · `81` <:chip:3> · ×3');
+    expect(body).toContain('⬜ 📦 **Common Relic 1×1A**'); // no emoji uploaded yet: fallbacks
+    expect(body).not.toContain('`common_1x1_a`');
+    expect(body).not.toMatch(/total|🔒/i);
+    setEmojiMap({});
     expect(find(payload, 'stash:sellmenu:0:id').disabled).toBe(false);
   });
 
@@ -61,7 +65,7 @@ describe('/stash', () => {
     const rows = getStash(db, user.id);
     const order = sort => {
       const lines = allText(stash.buildStashPayload(rows, { sort })).split('\n').filter(l => l.includes('×'));
-      return lines.map(l => l.match(/`(\w+)\s*`/)[1]);
+      return lines.map(l => l.match(/Relic/) && l.split('**')[1].split(' ')[0].toLowerCase() + '_1x1_a');
     };
     expect(order('id')).toEqual(['common_1x1_a', 'mythic_1x1_a', 'rare_1x1_a']);
     expect(order('rarity')).toEqual(['mythic_1x1_a', 'rare_1x1_a', 'common_1x1_a']);
@@ -116,7 +120,7 @@ describe('/stash', () => {
     const payload = lastReply(open);
     expect(payload.flags & MessageFlags.Ephemeral).toBeTruthy();
     expect(allText(payload)).toContain('192');
-    expect(allText(payload)).toContain('common_1x1_a'); // nothing owned, still listed
+    expect(allText(payload)).toContain('Common Relic 1×1A'); // nothing owned, still listed
 
     const next = interaction({ customId: 'stash:catpage:3' });
     await stash.handleComponent(next, {}, db);

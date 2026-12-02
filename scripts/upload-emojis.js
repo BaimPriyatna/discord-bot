@@ -4,9 +4,13 @@ import { REST, Routes } from 'discord.js';
 import { openDatabase, parseEnvFile, resolveBotConfig } from '../src/shared/database.js';
 
 const ROOT = process.cwd();
+// `prefix` is added to the file name, so rarity/epic.png becomes the emoji `rarity_epic`
+// and items/emojis/epic_1x1_a.png becomes `item_epic_1x1_a` (what /stash looks up).
 const ASSET_DIRS = {
-  cards: path.join(ROOT, 'assets', 'cards'),
-  emojis: path.join(ROOT, 'assets', 'emojis'),
+  cards: { dir: path.join(ROOT, 'assets', 'cards'), prefix: '' },
+  emojis: { dir: path.join(ROOT, 'assets', 'emojis'), prefix: '' },
+  rarity: { dir: path.join(ROOT, 'assets', 'rarity'), prefix: 'rarity_' },
+  items: { dir: path.join(ROOT, 'assets', 'items', 'emojis'), prefix: 'item_' },
 };
 const MANIFEST_PATH = path.join(ROOT, 'data', 'emojis.json');
 
@@ -26,12 +30,12 @@ function collectEmojiFiles(only, names) {
   const dirs = only && ASSET_DIRS[only] ? [ASSET_DIRS[only]] : Object.values(ASSET_DIRS);
   const files = [];
 
-  for (const dir of dirs) {
+  for (const { dir, prefix } of dirs) {
     if (!fs.existsSync(dir)) continue;
     for (const entry of fs.readdirSync(dir).sort()) {
       const ext = path.extname(entry).toLowerCase();
       if (ext !== '.png' && ext !== '.gif') continue;
-      const name = path.basename(entry, ext);
+      const name = prefix + path.basename(entry, ext);
       if (names && !names.has(name)) continue;
       if (!/^[a-zA-Z0-9_]{2,32}$/.test(name)) {
         console.warn(`[skip] Invalid Discord emoji name: ${entry}`);
@@ -63,7 +67,7 @@ async function main() {
   const files = collectEmojiFiles(only, names);
 
   if (files.length === 0) {
-    console.log('No emoji assets found in assets/cards or assets/emojis.');
+    console.log('No emoji assets found in assets/cards, assets/emojis, assets/rarity or assets/items/emojis.');
     return;
   }
 
