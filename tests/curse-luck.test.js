@@ -6,12 +6,14 @@ import {
   removeCurse,
   isCursed,
   getUserData,
+  getGlobalPlayerData,
   canPrayToday,
   getNextMidnightWIB,
   getTimeUntilMidnightWIB,
   randomizeLuckForAllUsers,
   rollLuck,
   updateLuckViaPray,
+  setLuckOverride,
 } from '../src/modules/curse/database.js';
 import { handleCommand as handleCurse, formatPrayLog } from '../src/modules/curse/handler.js';
 import { getEmoji } from '../src/shared/emojis.js';
@@ -351,5 +353,98 @@ describe('pray log records luck changes only', () => {
     await handleCurse(blocked, db);
     expect(blocked.reply.mock.calls[0][0].ephemeral).toBeUndefined();
     expect(getUserData(db, guild, user).last_pray_date).toBeNull();
+  });
+});
+
+describe('owner /change-luck override', () => {
+  const guild = '100000000000000001';
+  const user = '200000000000000001';
+  const owner = OWNER_ID;
+  let db;
+
+  beforeEach(() => {
+    db = openDatabase(':memory:');
+  });
+
+  function interactionFor(commandName, options = {}) {
+    return {
+      commandName,
+      guildId: guild,
+      user: { id: owner, toString: () => `<@${owner}>` },
+      options,
+      reply: vi.fn().mockResolvedValue(undefined),
+    };
+  }
+
+  it('stores luck beyond the natural -3..3 pool and reports the previous value', () => {
+    getOrCreateUser(db, guild, user, 1000);
+
+    const first = setLuckOverride(db, user, 99);
+    expect(first.previousLuck).toBe(0);
+    expect(getGlobalPlayerData(db, user).luck).toBe(99);
+
+    const second = setLuckOverride(db, user, -99);
+    expect(second.previousLuck).toBe(99);
+    expect(getGlobalPlayerData(db, user).luck).toBe(-99);
+  });
+
+  it('clamps out-of-range input to the -99..99 window', () => {
+    getOrCreateUser(db, guild, user, 1000);
+    setLuckOverride(db, user, 500);
+    expect(getGlobalPlayerData(db, user).luck).toBe(99);
+    setLuckOverride(db, user, -500);
+    expect(getGlobalPlayerData(db, user).luck).toBe(-99);
+  });
+
+  it('/pray under an override always yields +0 and does not consume the daily pray', async () => {
+    getOrCreateUser(db, guild, user, 1000);
+    setLuckOverride(db, user, 10);
+
+    const interaction = interactionFor('pray');
+    // /pray acts as the invoking user, not the owner
+    interaction.user = { id: user, toString: () => `<@${user}>` };
+    await handleCurse(interaction, db);
+
+    expect(fieldValueSafe(interaction, 'Pray Result')).toContain('`+0 luck`');
+    const data = getGlobalPlayerData(db, user);
+    expect(data.luck).toBe(10);
+    expect(data.last_pray_date).toBeNull();
+  });
+
+  it('the daily reset pulls overridden luck back into the -3..3 pool', () => {
+    getOrCreateUser(db, guild, user, 1000);
+    setLuckOverride(db, user, 50);
+
+    randomizeLuckForAllUsers(db);
+    const luck = getGlobalPlayerData(db, user).luck;
+    expect(luck).toBeGreaterThanOrEqual(-3);
+    expect(luck).toBeLessThanOrEqual(3);
+  });
+
+  function fieldValueSafe(interaction, name) {
+    return interaction.reply.mock.calls[0][0].embeds[0].data.fields.find(f => f.name === name)?.value;
+  }
+
+  it('the /change-luck command is owner-only', async () => {
+    getOrCreateUser(db, guild, user, 1000);
+    const intruder = interactionFor('change-luck', {
+      getUser: () => ({ id: user, toString: () => `<@${user}>` }),
+      getInteger: () => 10,
+    });
+    intruder.user = { id: '999', toString: () => '<@999>' };
+    await handleCurse(intruder, db);
+    expect(intruder.reply.mock.calls[0][0].ephemeral).toBe(true);
+    expect(getGlobalPlayerData(db, user).luck).toBe(0);
+  });
+
+  it('the owner can set a target\'s luck through the command', async () => {
+    getOrCreateUser(db, guild, user, 1000);
+    const interaction = interactionFor('change-luck', {
+      getUser: () => ({ id: user, toString: () => `<@${user}>` }),
+      getInteger: () => 7,
+    });
+    await handleCurse(interaction, db);
+    expect(getGlobalPlayerData(db, user).luck).toBe(7);
+    expect(interaction.reply.mock.calls[0][0].ephemeral).toBeUndefined();
   });
 });

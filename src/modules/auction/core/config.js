@@ -13,6 +13,7 @@ export const AUCTION_CONFIG = {
     maxAttempts: 2000,
     maxItemShare: 0.5,
     emptyLeafFraction: [0.08, 0.20],
+    maxSecretPerBoard: 1,
     // Big footprints lean toward higher rarity, small ones toward lower (pool composition only).
     sizeRarityBias: 1.0,
     biasReferenceArea: 4,
@@ -38,7 +39,7 @@ export const AUCTION_CONFIG = {
       minRaiseIncrement: 20,
       maxItemShare: 0.65,
       mythicBoardChance: 0.15,
-      rarityWeights: { common: 50, uncommon: 28, rare: 14, epic: 6, legendary: 1.7, mythic: 3 },
+      rarityWeights: { common: 50, uncommon: 28, rare: 14, epic: 6, legendary: 1.7, mythic: 3, secret: 0.02 },
     },
     silver: {
       valueBand: [800, 2400],
@@ -47,7 +48,7 @@ export const AUCTION_CONFIG = {
       openingBid: 150,
       minRaiseIncrement: 50,
       mythicBoardChance: 0.45,
-      rarityWeights: { common: 17, uncommon: 23, rare: 28, epic: 19, legendary: 10, mythic: 5 },
+      rarityWeights: { common: 17, uncommon: 23, rare: 28, epic: 19, legendary: 10, mythic: 5, secret: 0.05 },
     },
     gold: {
       valueBand: [2400, 8000],
@@ -56,7 +57,7 @@ export const AUCTION_CONFIG = {
       openingBid: 500,
       minRaiseIncrement: 150,
       mythicBoardChance: 0.70,
-      rarityWeights: { common: 2, uncommon: 4, rare: 10, epic: 28, legendary: 42, mythic: 14 },
+      rarityWeights: { common: 2, uncommon: 4, rare: 10, epic: 28, legendary: 42, mythic: 14, secret: 0.1 },
     },
   },
 
@@ -69,7 +70,17 @@ export const AUCTION_CONFIG = {
     floorFraction: 0.95,
   },
 
-  luck: { chancePerPoint: 0.04, maxSwaps: 2, valueSlope: 0.5 },
+  luck: {
+    chancePerPoint: 0.04,
+    maxSwaps: 2,
+    valueSlope: 0.5,
+    // Owner /change-luck territory: |luck| beyond this bound is an override. The swap
+    // cap no longer applies and every point past the bound amplifies the per-item
+    // swap chance far more than a natural point.
+    bound: 3,
+    overdriveChancePerPoint: 0.15,
+    overdriveRarityFloor: 'legendary',
+  },
 
   bots: { luckRange: [-3, 3], bankrollMultiple: [0.8, 1.6], noiseDecay: 0.6 },
 

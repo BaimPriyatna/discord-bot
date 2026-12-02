@@ -11,8 +11,10 @@ CREATE TABLE IF NOT EXISTS guilds (
 );
 
 CREATE TABLE IF NOT EXISTS global_players (
+  -- luck can go beyond ±3 via the owner /change-luck override; the daily reset pulls it
+  -- back into the natural -3..3 pool, so the range is enforced by the application, not here.
   discord_user_id TEXT PRIMARY KEY,
-  luck INTEGER NOT NULL DEFAULT 0 CHECK(luck BETWEEN -3 AND 3),
+  luck INTEGER NOT NULL DEFAULT 0,
   is_cursed INTEGER NOT NULL DEFAULT 0,
   last_daily_claim_at INTEGER,
   last_pray_date INTEGER,
@@ -342,6 +344,32 @@ function applyMigrations(db) {
   }
   if (!existing({ table: 'gt_offers', col: 'note' })) {
     db.exec(`ALTER TABLE gt_offers ADD COLUMN note TEXT`);
+  }
+
+  // Old databases constrained global_players.luck to -3..3; /change-luck needs the full
+  // -99..99 range. SQLite cannot drop a CHECK, so rebuild the table without it.
+  const tableSql = db.prepare(
+    `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'global_players'`
+  ).get()?.sql;
+  if (tableSql && tableSql.includes('luck BETWEEN -3 AND 3')) {
+    db.exec(`
+      BEGIN IMMEDIATE;
+      CREATE TABLE global_players_migrated (
+        discord_user_id TEXT PRIMARY KEY,
+        luck INTEGER NOT NULL DEFAULT 0,
+        is_cursed INTEGER NOT NULL DEFAULT 0,
+        last_daily_claim_at INTEGER,
+        last_pray_date INTEGER,
+        last_pray_delta INTEGER,
+        created_at INTEGER NOT NULL
+      );
+      INSERT INTO global_players_migrated
+        SELECT discord_user_id, luck, is_cursed, last_daily_claim_at, last_pray_date, last_pray_delta, created_at
+        FROM global_players;
+      DROP TABLE global_players;
+      ALTER TABLE global_players_migrated RENAME TO global_players;
+      COMMIT;
+    `);
   }
 }
 

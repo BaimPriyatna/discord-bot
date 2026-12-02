@@ -10,9 +10,14 @@ import {
   canPrayToday,
   canPrayTodayForUser,
   updateLuckViaPray,
+  setLuckOverride,
+  hasLuckOverride,
   getLuckClassification,
   getTimeUntilMidnightWIB,
   rollLuck,
+  CHANGE_LUCK_MIN,
+  CHANGE_LUCK_MAX,
+  LUCK_BOUND,
 } from './database.js';
 import { scheduleDailyLuckReset } from './scheduler.js';
 
@@ -56,6 +61,16 @@ export const commands = [
   new SlashCommandBuilder()
     .setName('pray')
     .setDescription('Pray to reroll your luck for today'),
+  new SlashCommandBuilder()
+    .setName('change-luck')
+    .setDescription('Override a user\'s luck until the daily reset (Owner only)')
+    .addUserOption(o =>
+      o.setName('target').setDescription('User whose luck to change').setRequired(true)
+    )
+    .addIntegerOption(o =>
+      o.setName('luck').setDescription(`New luck value (${CHANGE_LUCK_MIN} to ${CHANGE_LUCK_MAX})`)
+        .setRequired(true).setMinValue(CHANGE_LUCK_MIN).setMaxValue(CHANGE_LUCK_MAX)
+    ),
 ].map(c => c.toJSON());
 
 export async function handleCommand(interaction, db) {
@@ -69,6 +84,8 @@ export async function handleCommand(interaction, db) {
     await handleStatusCommand(interaction, db);
   } else if (commandName === 'pray') {
     await handlePrayCommand(interaction, db);
+  } else if (commandName === 'change-luck') {
+    await handleChangeLuckCommand(interaction, db);
   }
 }
 
@@ -177,6 +194,68 @@ async function handleCleanCommand(interaction, db) {
   });
 }
 
+async function handleChangeLuckCommand(interaction, db) {
+  if (interaction.user.id !== OWNER_ID) {
+    return await interaction.reply({
+      embeds: [
+        new EmbedBuilder()
+          .setColor(0x37474F)
+          .setDescription('### Access Denied\nOnly the bot owner can use this command.')
+      ],
+      ephemeral: true
+    });
+  }
+
+  const target = interaction.options.getUser('target', true);
+  const newLuck = interaction.options.getInteger('luck', true);
+
+  if (newLuck < CHANGE_LUCK_MIN || newLuck > CHANGE_LUCK_MAX) {
+    return await interaction.reply({
+      embeds: [
+        new EmbedBuilder()
+          .setColor(0x37474F)
+          .setDescription(`### Invalid Value\nLuck must be between ${CHANGE_LUCK_MIN} and ${CHANGE_LUCK_MAX}.`)
+      ],
+      ephemeral: true
+    });
+  }
+
+  const result = setLuckOverride(db, target.id, newLuck);
+  const beyond = Math.abs(newLuck) > LUCK_BOUND;
+
+  const fields = [
+    { name: 'Target', value: `${target}`, inline: true },
+    { name: 'Before', value: `\`${result.previousLuck}\` ${getLuckClassification(result.previousLuck)}`, inline: true },
+    { name: 'After', value: `\`${result.luck}\` ${getLuckClassification(result.luck)}`, inline: true },
+  ];
+
+  if (beyond) {
+    fields.push({
+      name: 'Overdrive',
+      value: newLuck > 0
+        ? `${prefixEmoji('pray_miracle', 'Secret-grade luck: the swap limit is lifted, hidden items can become legendary or above, and each extra point amplifies the effect far beyond a normal luck point.')}`
+        : `${prefixEmoji('pray_forsaken', 'The swap limit is lifted and each extra point amplifies the downgrade effect far beyond a normal luck point.')}`,
+      inline: false
+    });
+  }
+
+  await interaction.reply({
+    embeds: [
+      new EmbedBuilder()
+        .setColor(newLuck > 0 ? 0xFFD700 : 0x1A0028)
+        .setDescription(
+          `${headerLine(newLuck > 0 ? 'pray_miracle' : 'pray_forsaken', 'Fate Rewritten')}\n` +
+          `> *The owner's hand reaches past the natural order...*\n\n` +
+          `${target}'s luck has been set to \`${result.luck}\`.` +
+          (beyond ? ' Beyond the natural bound, the real effect is massively amplified.' : '')
+        )
+        .addFields(fields)
+        .setFooter({ text: 'Prayer cannot alter this fate. Expires at the midnight WIB luck reset.' })
+        .setTimestamp()
+    ]
+  });
+}
+
 async function handleStatusCommand(interaction, db) {
   const userData = getUserData(db, interaction.guildId, interaction.user.id);
 
@@ -192,7 +271,12 @@ async function handleStatusCommand(interaction, db) {
     : prefixEmoji('clean_free', '`CLEAN`');
   const luckClassification = getLuckClassification(userData.luck);
   const luckEmoji = getLuckEmoji(userData.luck);
-  const luckFlavour = LUCK_FLAVOUR[userData.luck] ?? '';
+  const luckFlavour = LUCK_FLAVOUR[userData.luck]
+    ?? (userData.luck > 3
+      ? 'The owner rewrote your fate — reality bends far beyond its natural limits.'
+      : userData.luck < -3
+        ? 'The owner damned your fate — reality bends against you far beyond its natural limits.'
+        : '');
   // canPrayToday is a pure function — pass the stored timestamp directly
   const prayAvailable = canPrayToday(userData.last_pray_date);
   const prayStatus = prayAvailable
@@ -226,7 +310,7 @@ async function handleStatusCommand(interaction, db) {
   const embed = new EmbedBuilder()
     .setColor(embedColor)
     .setDescription(
-      `${headerLine(LUCK_EMOJI_KEY[userData.luck], 'Player Status')}\n` +
+      `${headerLine(LUCK_EMOJI_KEY[Math.max(-3, Math.min(3, userData.luck))] ?? 'luck_zero', 'Player Status')}\n` +
       `${interaction.user}\n> *${luckFlavour}*`
     )
     .addFields(fields)
@@ -282,6 +366,28 @@ async function handlePrayCommand(interaction, db) {
             { name: 'Curse', value: prefixEmoji('curse_cast', '`ACTIVE`'), inline: true },
             { name: 'Luck', value: `${getLuckEmoji(-3) ? `${getLuckEmoji(-3)} ` : ''}\`-3\` (Locked)`, inline: true },
             { name: 'Solution', value: 'Ask the owner to cleanse you', inline: false }
+          )
+          .setFooter({ text: 'Your daily pray was not consumed.' })
+      ]
+    });
+  }
+
+  // Under a /change-luck override prayer never has any effect: luck stays exactly as the
+  // owner set it (always +0) and the daily pray is not consumed.
+  if (hasLuckOverride(globalData.luck)) {
+    return await interaction.reply({
+      embeds: [
+        new EmbedBuilder()
+          .setColor(globalData.luck > 0 ? 0xFFD700 : 0x1A0028)
+          .setDescription(
+            `${headerLine(globalData.luck > 0 ? 'pray_miracle' : 'pray_forsaken', 'Your Fate Has Been Rewritten')}\n` +
+            `> *The heavens see the owner's signature on your fate — and look away.*\n\n` +
+            `Your luck is held at \`${globalData.luck}\` by an override. Prayer cannot move it, not even by a single point.`
+          )
+          .addFields(
+            { name: 'Luck', value: `${getLuckEmoji(globalData.luck) ? `${getLuckEmoji(globalData.luck)} ` : ''}\`${globalData.luck}\` ${getLuckClassification(globalData.luck)} (Locked)`, inline: true },
+            { name: 'Pray Result', value: '`+0 luck`', inline: true },
+            { name: 'Expires', value: prefixEmoji('hourglass', 'Midnight WIB luck reset'), inline: true }
           )
           .setFooter({ text: 'Your daily pray was not consumed.' })
       ]
@@ -356,7 +462,7 @@ const LUCK_EMOJI_KEY = {
 };
 
 function getLuckEmoji(luck) {
-  const key = LUCK_EMOJI_KEY[luck];
+  const key = LUCK_EMOJI_KEY[Math.max(-3, Math.min(3, luck))];
   return key ? getEmoji(key) : '';
 }
 

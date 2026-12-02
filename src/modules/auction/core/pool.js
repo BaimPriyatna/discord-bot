@@ -1,7 +1,7 @@
 import { AUCTION_CONFIG } from './config.js';
 import { AUTHORED_ITEMS } from './items.js';
 
-export const RARITIES = Object.freeze(['common', 'uncommon', 'rare', 'epic', 'legendary', 'mythic']);
+export const RARITIES = Object.freeze(['common', 'uncommon', 'rare', 'epic', 'legendary', 'mythic', 'secret']);
 
 export const RARITY_BASE_VALUE = Object.freeze({
   common: 8,
@@ -10,6 +10,7 @@ export const RARITY_BASE_VALUE = Object.freeze({
   epic: 90,
   legendary: 200,
   mythic: 450,
+  secret: 1000,
 });
 
 const VARIANTS = [

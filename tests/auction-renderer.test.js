@@ -359,7 +359,7 @@ describe('asset checker script', () => {
 
     const relaxed = run(dir);
     expect(relaxed.status).toBe(0);
-    expect(relaxed.stdout).toContain('Found 3/194 expected files, 191 missing, 2 warnings.');
+    expect(relaxed.stdout).toContain('Found 3/226 expected files, 223 missing, 2 warnings.');
     expect(relaxed.stdout).toContain('auction/board-background.png');
     expect(relaxed.stdout).toContain('unknown.png: 100x100, expected 96x96');
     expect(relaxed.stdout).toContain('common_2x1_a.png: aspect 1.00 does not match footprint 2x1');

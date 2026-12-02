@@ -12,6 +12,19 @@ export const RARITY_COLORS = Object.freeze({
   epic: '#8e24aa',
   legendary: '#fb8c00',
   mythic: '#e91e63',
+  secret: '#88c8f8',  // blue crystal
+});
+
+// Colors extracted directly from assets/rarity/secret.png — the 5 dominant crystal colors + shadow/white.
+// Slightly saturated beyond raw extract for distinct gradient stops, but kept pastel (not full vivid).
+const CRYSTAL_PALETTE = Object.freeze({
+  shadow:   '#180838',  // deep purple-black outline
+  white:    '#f8f8f8',  // crystal core highlight
+  blue:     '#88c8f8',  // blue crystal — softened from raw #a8d8f8, still distinct
+  lavender: '#c898f8',  // lavender — from raw #d8b8f8, pushed slightly violet
+  pink:     '#f890e0',  // pink — from raw #f8b8f8, pushed slightly magenta
+  gold:     '#f8d868',  // gold — from raw #f8e8a8, warmed up
+  mint:     '#70ddb8',  // mint — from raw #98e8d8, slightly more saturated
 });
 
 const COLORS = {
@@ -78,7 +91,21 @@ function drawHiddenTile(g, tile, unknownImage, cellSize) {
 function drawRevealedTile(g, tile, artImage, symbol, config) {
   const { inner } = tile;
   const color = RARITY_COLORS[tile.item.rarity] ?? RARITY_COLORS.common;
-  g.fillStyle = tint(color, COLORS.panelBase, 0.78);
+
+  if (tile.item.rarity === 'secret') {
+    // Dark base, then 5-color crystal gradient on top at equal intervals.
+    g.fillStyle = tint(CRYSTAL_PALETTE.shadow, COLORS.panelBase, 0.5);
+    g.fillRect(inner.x, inner.y, inner.w, inner.h);
+    const bgGrad = g.createLinearGradient(inner.x, inner.y, inner.x + inner.w, inner.y + inner.h);
+    bgGrad.addColorStop(0,    'rgba(136, 200, 248, 0.28)');  // blue
+    bgGrad.addColorStop(0.25, 'rgba(200, 152, 248, 0.26)');  // lavender
+    bgGrad.addColorStop(0.5,  'rgba(248, 144, 224, 0.24)');  // pink
+    bgGrad.addColorStop(0.75, 'rgba(248, 216, 104, 0.20)');  // gold
+    bgGrad.addColorStop(1,    'rgba(112, 221, 184, 0.18)');  // mint
+    g.fillStyle = bgGrad;
+  } else {
+    g.fillStyle = tint(color, COLORS.panelBase, 0.78);
+  }
   g.fillRect(inner.x, inner.y, inner.w, inner.h);
 
   const pad = config.render.itemPadding;
@@ -131,9 +158,55 @@ function drawSwapClover(g, tile) {
   }
 }
 
+// Crystal gradient border for secret rarity tiles. Colors extracted from assets/rarity/secret.png.
+// 5 colors distributed evenly: blue → lavender → pink → gold → mint.
+// Fully within inner bounds so no side is clipped, even for tiles at canvas edge.
+function drawSecretBorder(g, tile) {
+  const { inner } = tile;
+  const lw = 5;
+  const inset = lw / 2 + 1;
+  const x = inner.x + inset;
+  const y = inner.y + inset;
+  const w = inner.w - inset * 2;
+  const h = inner.h - inset * 2;
+
+  // Glow pass: lavender aura fully inside inner.
+  g.save();
+  g.shadowColor = CRYSTAL_PALETTE.lavender;
+  g.shadowBlur = 14;
+  g.lineWidth = lw;
+  g.strokeStyle = CRYSTAL_PALETTE.lavender;
+  g.strokeRect(x, y, w, h);
+  g.restore();
+
+  // Main 5-color gradient stroke.
+  const grad = g.createLinearGradient(inner.x, inner.y, inner.x + inner.w, inner.y + inner.h);
+  grad.addColorStop(0,    CRYSTAL_PALETTE.blue);
+  grad.addColorStop(0.25, CRYSTAL_PALETTE.lavender);
+  grad.addColorStop(0.5,  CRYSTAL_PALETTE.pink);
+  grad.addColorStop(0.75, CRYSTAL_PALETTE.gold);
+  grad.addColorStop(1,    CRYSTAL_PALETTE.mint);
+  g.lineWidth = lw;
+  g.strokeStyle = grad;
+  g.strokeRect(x, y, w, h);
+
+  // Thin white inner shimmer.
+  g.lineWidth = 1;
+  g.strokeStyle = CRYSTAL_PALETTE.white;
+  g.globalAlpha = 0.35;
+  g.strokeRect(x + lw, y + lw, w - lw * 2, h - lw * 2);
+  g.globalAlpha = 1;
+}
+
 function drawBorder(g, tile) {
   const { inner } = tile;
   const rarity = tile.revealed ? tile.item.rarity : (tile.rarityRevealed ? tile.rarity : null);
+
+  if (rarity === 'secret') {
+    drawSecretBorder(g, tile);
+    return;
+  }
+
   const color = rarity ? (RARITY_COLORS[rarity] ?? RARITY_COLORS.common) : COLORS.hiddenBorder;
   g.lineWidth = 3;
   g.strokeStyle = color;

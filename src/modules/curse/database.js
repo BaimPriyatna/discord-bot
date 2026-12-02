@@ -119,6 +119,20 @@ export function rollLuck() {
   return randomInt(-3, 4);
 }
 
+export const LUCK_BOUND = 3;
+export const CHANGE_LUCK_MIN = -99;
+export const CHANGE_LUCK_MAX = 99;
+
+/**
+ * True while a /change-luck override is active: luck sits outside the natural -3..3
+ * pool, so the daily reset will wipe it and /pray cannot touch it.
+ * @param {number} luck
+ * @returns {boolean}
+ */
+export function hasLuckOverride(luck) {
+  return typeof luck === 'number' && (luck > LUCK_BOUND || luck < -LUCK_BOUND);
+}
+
 /**
  * Check if a user can pray today, querying global_players.
  * Thin wrapper used by handler and scheduler.
@@ -158,6 +172,12 @@ export function updateLuckViaPray(db, discordUserId, newLuck) {
       return { ok: true, actualLuck: -3, previousLuck };
     }
 
+    // Under a /change-luck override prayer has no effect at all: luck stays as the owner
+    // set it, and the daily pray is not consumed.
+    if (hasLuckOverride(previousLuck)) {
+      return { ok: true, actualLuck: previousLuck, previousLuck, sealed: true };
+    }
+
     const clampedLuck = Math.max(-3, Math.min(3, newLuck));
     const delta = clampedLuck - previousLuck;
 
@@ -165,6 +185,26 @@ export function updateLuckViaPray(db, discordUserId, newLuck) {
       .run(clampedLuck, now, delta === 0 ? null : delta, discordUserId);
 
     return { ok: true, actualLuck: clampedLuck, previousLuck };
+  });
+}
+
+/**
+ * Owner-only /change-luck: set a user's luck anywhere in [-99, 99], beyond the natural
+ * -3..3 pool. The daily reset rewrites every luck back into the pool, so the override
+ * always expires at the next midnight WIB.
+ * @param {import('better-sqlite3').Database} db
+ * @param {string} discordUserId
+ * @param {number} newLuck
+ * @returns {{ok: boolean, previousLuck: number, luck: number}}
+ */
+export function setLuckOverride(db, discordUserId, newLuck) {
+  const clamped = Math.max(CHANGE_LUCK_MIN, Math.min(CHANGE_LUCK_MAX, Math.round(newLuck)));
+
+  return runImmediate(db, () => {
+    ensureGlobalPlayer(db, discordUserId);
+    const previousLuck = db.prepare('SELECT luck FROM global_players WHERE discord_user_id = ?').get(discordUserId).luck;
+    db.prepare('UPDATE global_players SET luck = ? WHERE discord_user_id = ?').run(clamped, discordUserId);
+    return { ok: true, previousLuck, luck: clamped };
   });
 }
 
@@ -218,6 +258,8 @@ export function updateDailyClaim(db, discordUserId, now = nowUnix()) {
  * @returns {string}
  */
 export function getLuckClassification(luck) {
+  if (luck > LUCK_BOUND) return 'Fate Rewritten';
+  if (luck < -LUCK_BOUND) return 'Fate Damned';
   switch (luck) {
     case 3: return 'Extremely Lucky';
     case 2: return 'Very Lucky';

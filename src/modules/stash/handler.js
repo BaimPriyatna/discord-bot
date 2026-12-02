@@ -149,7 +149,7 @@ export function buildStashPayload(rows, { page = 0, sort = 'id', owner = 'Your',
   const container = new ContainerBuilder().setAccentColor(0x3498db)
     .addSectionComponents(
       new SectionBuilder()
-        .addTextDisplayComponents(text(`## 🎒 ${owner}'s Stash`))
+        .addTextDisplayComponents(text(`## ${getEmoji('stash_logo', '🎒')} ${owner}'s Stash`))
         .setButtonAccessory(button(`stash:cat:${current}:${key}${ownerSuffix}`, '?')),
       new SectionBuilder()
         .addTextDisplayComponents(text('Sell items for chips'))

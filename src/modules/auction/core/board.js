@@ -84,10 +84,14 @@ export function generateBoard({ tier, rng, ctx }) {
     const items = [];
     let total = 0;
     let largest = 0;
+    let secretCount = 0;
     for (const [idx, leaf] of itemLeaves.entries()) {
       let w = stats.weights(tier, leaf.w, leaf.h);
       if (!allowMythic && mythicIdx >= 0 && w[mythicIdx] > 0) {
-        w = w.map((v, i) => (i === mythicIdx ? 0 : v));
+        const zeroed = w.map((v, i) => (i === mythicIdx ? 0 : v));
+        // A mythic-only footprint (e.g. 4x4) must stay mythic: dropping its only
+        // available rarity would leave nothing to place.
+        if (zeroed.some(v => v > 0)) w = zeroed;
       }
       const rarity = RARITIES[rng.weighted(w)];
       const def = rng.pick(pool.bySize.get(sizeKey(leaf.w, leaf.h)).get(rarity));
@@ -103,10 +107,12 @@ export function generateBoard({ tier, rng, ctx }) {
       });
       total += def.value;
       largest = Math.max(largest, def.value);
+      if (rarity === 'secret') secretCount++;
     }
 
     if (total < bandMin || total > bandMax) continue;
     if (largest / total > maxItemShare) continue;
+    if (secretCount > config.board.maxSecretPerBoard) continue;
 
     return {
       cols: columns,
