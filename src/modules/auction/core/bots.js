@@ -1,4 +1,4 @@
-import { RARITIES } from './pool.js';
+import { RARITIES, RARITY_BASE_VALUE } from './pool.js';
 import { expectedValue, hiddenExpectedValue } from './public-info.js';
 
 const rarityIndex = rarity => RARITIES.indexOf(rarity);
@@ -112,6 +112,9 @@ export function decideBotBid(ctx, seat, snapshot, rng) {
     for (const it of snapshot.revealed) {
       if (rarityIndex(it.rarity) >= minIdx) excited += it.value;
     }
+    for (const h of snapshot.hidden) {
+      if (h.rarityRevealed && rarityIndex(h.rarity) >= minIdx) excited += RARITY_BASE_VALUE[h.rarity] ?? 0;
+    }
     base += Math.min(boost * excited, cap * base);
   }
   if (persona.commonWeight !== undefined) {
@@ -121,7 +124,7 @@ export function decideBotBid(ctx, seat, snapshot, rng) {
   }
   if (sizeFever > 0) {
     for (const h of snapshot.hidden) {
-      if (h.w * h.h >= 9) base += sizeFever * stats.mean(snapshot.tier, h.w, h.h);
+      if (h.sizeRevealed && h.w * h.h >= 9) base += sizeFever * stats.mean(snapshot.tier, h.w, h.h);
     }
   }
 

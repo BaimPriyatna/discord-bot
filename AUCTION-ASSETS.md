@@ -13,9 +13,8 @@ art can be added gradually. Assets are loaded once per process; **restart the bo
 
 | Path | Size | Notes |
 |---|---|---|
-| `auction/board-background.png` | at least 1280 × 1024 | Scaled to cover the board. Only visible in the 3 px gaps between tiles, so keep it calm. |
-| `auction/unknown.png` | 128 × 128 | Tile for hidden items. Repeated once **per cell**, so a 3 × 2 item shows six tiles; it must tile cleanly. |
-| `rarity/<rarity>.png` | up to 128 px, square-ish | One badge per rarity: `common`, `uncommon`, `rare`, `epic`, `legendary`, `mythic`. Drawn at 44 px, bottom-right of the tile. |
+| `auction/board-background.png` | at least 1152 × 960 | Scaled to cover the 12 × 10 board. It is visible in the 2 px gaps **and intentionally empty cells**, so keep it calm. |
+| `auction/unknown.png` | 96 × 96 | Tile for hidden items. Repeated once **per cell**, so a 3 × 2 item shows six tiles; it must tile cleanly. |
 | `<item.image>` | see below | One per item definition. The path comes from the definition's `image` field. |
 
 ### Item art
@@ -32,7 +31,7 @@ art can be added gradually. Assets are loaded once per process; **restart the bo
 - Footprints are rectangles with sides 1 to 4 (16 sizes: 1×1 … 4×4), landscape and portrait both
   valid. Every size needs several items across at least two rarities (Luck swaps items within a
   footprint).
-- Emoji items (`renderMode: "emoji"`) are always 1 × 1 and exactly 128 × 128 with a transparent
+- Emoji items (`renderMode: "emoji"`) are always 1 × 1 and exactly 96 × 96 with a transparent
   background. Their `image` points into `items/emojis/`.
 
 ## Checking and previewing
@@ -47,11 +46,11 @@ npm run preview:auction -- --assets /path/to/assets --tier gold --seed 3 --final
 ```
 
 `--rounds N` reveals as if N rounds had started (0 = everything hidden); `--final 1` runs to the end,
-including the Final Unveil, where items swapped by Luck get a gold border.
+including the Final Unveil, where items swapped by Luck get a small clover mark.
 
 ## What is drawn where
 
 - Hidden item: `unknown.png` per cell, dark border, a small index tag (top-left) matching the legend
   in the embed.
-- Revealed item: rarity-tinted panel, item art, rarity badge, rarity-coloured border, index tag.
+- Revealed item: rarity-tinted panel, item art, rarity-coloured border, index tag.
 - The index tag uses a built-in pixel font, so no system fonts are required on the server.

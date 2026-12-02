@@ -52,7 +52,7 @@ function collectEmojiFiles(only, names) {
 }
 
 function toDataUri(filePath, ext) {
-  const mime = ext === '.gif' ? 'image/gif' : 'image/png';
+  const mime = ext === 'gif' ? 'image/gif' : 'image/png';
   const base64 = fs.readFileSync(filePath).toString('base64');
   return `data:${mime};base64,${base64}`;
 }

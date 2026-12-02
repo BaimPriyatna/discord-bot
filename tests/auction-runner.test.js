@@ -11,6 +11,7 @@ import { createRng } from '../src/modules/auction/core/rng.js';
 
 const ctx = createAuctionContext();
 const GUILD = '100000000000000001';
+const OTHER_GUILD = '100000000000000002';
 const CHANNEL = '300000000000000001';
 const A = '200000000000000001';
 const B = '200000000000000002';
@@ -110,6 +111,18 @@ describe('lobby', () => {
     expect((await env.runner.join(id, player(B))).reason).toBe('insufficient_funds');
   });
 
+  it('allows the same player to join concurrent auctions in different guilds', () => {
+    const first = env.runner.createLobby({ guildId: GUILD, channelId: CHANNEL, creator: player(A), tier: 'bronze' });
+    getOrCreateUser(env.db, OTHER_GUILD, A, 1);
+
+    const second = env.runner.createLobby({
+      guildId: OTHER_GUILD, channelId: '300000000000000002', creator: player(A), tier: 'bronze',
+    });
+
+    expect(first.ok).toBe(true);
+    expect(second.ok).toBe(true);
+  });
+
   it('refuses joins when the table is full or the window has closed', async () => {
     const lobby = env.runner.createLobby({ guildId: GUILD, channelId: CHANNEL, creator: player(A), tier: 'bronze' });
     for (let i = 3; i <= 7; i++) {
@@ -177,10 +190,10 @@ describe('timeline and bidding rules', () => {
     const bidding = env.runner.getView(id, A);
     expect(bidding).toMatchObject({ stage: 'bidding', round: 1 });
     expect(bidding.deadlineMs).toBe(started.deadlineMs + 30 * SEC);
-    expect(bidding.auction.board.items.some(i => i.revealed)).toBe(true);
+    expect(bidding.auction.board.items.some(i => i.sizeRevealed || i.rarityRevealed || i.revealed)).toBe(true);
   });
 
-  it('validates bids, holds only raises\' differences and reads funds from the ledger', async () => {
+  it('allows one bid per round and holds only the increase between rounds', async () => {
     await runUntil(env, id, inBidding);
 
     expect((await env.runner.bid(id, 'stranger', 100)).reason).toBe('not_participant');
@@ -189,15 +202,24 @@ describe('timeline and bidding rules', () => {
 
     const first = await env.runner.bid(id, A, 100);
     expect(first).toMatchObject({ ok: true, amount: 100, delta: 100, balanceAfter: 900 });
-    expect((await env.runner.bid(id, A, 100)).reason).toBe('not_a_raise');
-    expect((await env.runner.bid(id, A, 110)).reason).toBe('below_increment');
+    expect((await env.runner.bid(id, A, 100)).reason).toBe('already_bid_this_round');
+    expect((await env.runner.bid(id, A, 160)).reason).toBe('already_bid_this_round');
 
+    env.clock.t += 31 * SEC;
+    await env.runner.advance(id);
+    env.clock.t += 11 * SEC;
+    await env.runner.advance(id);
+    expect(await env.runner.bid(id, A, 110)).toMatchObject({ ok: false, reason: 'below_increment' });
     expect(await env.runner.bid(id, A, 160)).toMatchObject({ ok: true, delta: 60, balanceAfter: 840 });
     expect(balance(env.db, A)).toBe(840);
     expect(getAuctionHeld(env.db, id, env.users[A].id)).toBe(160);
 
     // chips spent elsewhere mid-auction shrink what can still be bid
     env.db.prepare('UPDATE users SET balance = 5 WHERE id = ?').run(env.users[A].id);
+    env.clock.t += 31 * SEC;
+    await env.runner.advance(id);
+    env.clock.t += 11 * SEC;
+    await env.runner.advance(id);
     expect((await env.runner.bid(id, A, 220)).reason).toBe('insufficient_funds');
     expect(verifyUserLedgerInvariant(env.db, env.users[B].id)).toBe(true);
   });
@@ -209,17 +231,18 @@ describe('timeline and bidding rules', () => {
     expect(balance(env.db, A)).toBe(1000);
   });
 
-  it('applies concurrent bids in order and keeps holds consistent', async () => {
+  it('accepts only the first concurrent bid in a round', async () => {
     await runUntil(env, id, inBidding);
     const results = await Promise.all([
       env.runner.bid(id, A, 100),
       env.runner.bid(id, A, 150),
       env.runner.bid(id, A, 200),
     ]);
-    expect(results.every(r => r.ok)).toBe(true);
-    expect(getAuctionHeld(env.db, id, env.users[A].id)).toBe(200);
-    expect(balance(env.db, A)).toBe(800);
-    expect(env.runner.getView(id, A).auction.you.bid).toBe(200);
+    expect(results.filter(r => r.ok)).toHaveLength(1);
+    expect(results.slice(1).every(r => r.reason === 'already_bid_this_round')).toBe(true);
+    expect(getAuctionHeld(env.db, id, env.users[A].id)).toBe(100);
+    expect(balance(env.db, A)).toBe(900);
+    expect(env.runner.getView(id, A).auction.you.bid).toBe(100);
   });
 
   it('never shows other seats\' bids while the auction is running', async () => {

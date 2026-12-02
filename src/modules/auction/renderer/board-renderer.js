@@ -75,7 +75,7 @@ function drawHiddenTile(g, tile, unknownImage, cellSize) {
   drawSymbol(g, '?', inner.x + (inner.w - w) / 2, inner.y + (inner.h - h) / 2, scale, COLORS.hiddenMark);
 }
 
-function drawRevealedTile(g, tile, artImage, badgeImage, symbol, config) {
+function drawRevealedTile(g, tile, artImage, symbol, config) {
   const { inner } = tile;
   const color = RARITY_COLORS[tile.item.rarity] ?? RARITY_COLORS.common;
   g.fillStyle = tint(color, COLORS.panelBase, 0.78);
@@ -91,27 +91,96 @@ function drawRevealedTile(g, tile, artImage, badgeImage, symbol, config) {
     const { w, h } = symbolSize(scale);
     drawSymbol(g, symbol, box.x + (box.w - w) / 2, box.y + (box.h - h) / 2, scale, color);
   }
+}
 
-  const size = Math.min(config.render.badgeSize, Math.floor(Math.min(inner.w, inner.h) / 2));
-  const bx = inner.x + inner.w - size - 4;
-  const by = inner.y + inner.h - size - 4;
-  if (badgeImage) {
-    g.drawImage(badgeImage, bx, by, size, size);
-  } else {
-    g.fillStyle = color;
-    g.beginPath();
-    g.arc(bx + size / 2, by + size / 2, size / 2.6, 0, Math.PI * 2);
-    g.fill();
+// 11x11 pixel-art 4-leaf clover (2x scale = 22x22 px) for Final Unveil Luck swaps.
+const CLOVER_ROWS = [
+  '...KK.KK...',
+  '..KLLKLLK..',
+  '..KLGKLGK..',
+  '.KKGKGKGKK.',
+  'KLLGGKGGLLK',
+  'KLGGGYGGGLK',
+  '.KKGKGKGKK.',
+  '..KGDKDGK..',
+  '..KKDKDKK..',
+  '....KDK....',
+  '....KK.....',
+];
+const CLOVER_PALETTE = {
+  K: '#0c0e14',
+  D: '#1b5e20',
+  G: '#43a047',
+  L: '#a5f59c',
+  Y: '#ffd54f',
+};
+
+function drawSwapClover(g, tile) {
+  const scale = 2;
+  const size = CLOVER_ROWS.length * scale;
+  const x0 = tile.inner.x + tile.inner.w - size - 4;
+  const y0 = tile.inner.y + tile.inner.h - size - 4;
+  for (let r = 0; r < CLOVER_ROWS.length; r++) {
+    const row = CLOVER_ROWS[r];
+    for (let c = 0; c < row.length; c++) {
+      const ch = row[c];
+      if (ch === '.') continue;
+      g.fillStyle = CLOVER_PALETTE[ch];
+      g.fillRect(x0 + c * scale, y0 + r * scale, scale, scale);
+    }
   }
 }
 
-function drawBorder(g, tile, swapped) {
+function drawBorder(g, tile) {
   const { inner } = tile;
-  const color = tile.revealed ? (RARITY_COLORS[tile.item.rarity] ?? RARITY_COLORS.common) : COLORS.hiddenBorder;
-  g.lineWidth = swapped ? 6 : 3;
-  g.strokeStyle = swapped ? COLORS.swap : color;
+  const rarity = tile.revealed ? tile.item.rarity : (tile.rarityRevealed ? tile.rarity : null);
+  const color = rarity ? (RARITY_COLORS[rarity] ?? RARITY_COLORS.common) : COLORS.hiddenBorder;
+  g.lineWidth = 3;
+  g.strokeStyle = color;
   const half = g.lineWidth / 2;
   g.strokeRect(inner.x + half, inner.y + half, inner.w - g.lineWidth, inner.h - g.lineWidth);
+}
+
+function drawRarityHint(g, cell, rarity, rarityImage, cellSize, gap) {
+  const color = RARITY_COLORS[rarity] ?? RARITY_COLORS.common;
+  const x = cell.x * cellSize + gap;
+  const y = cell.y * cellSize + gap;
+  const w = cellSize - 2 * gap;
+  const h = cellSize - 2 * gap;
+  const cx = x + w / 2;
+  const cy = y + h / 2;
+
+  g.save();
+  // Soft radial glow inside the single grid cell.
+  const grad = g.createRadialGradient(cx, cy, w * 0.05, cx, cy, w * 0.55);
+  grad.addColorStop(0, color);
+  grad.addColorStop(0.55, tint(color, COLORS.panelBase, 0.45));
+  grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  g.globalAlpha = 0.65;
+  g.fillStyle = grad;
+  g.fillRect(x, y, w, h);
+
+  g.globalAlpha = 0.95;
+  if (rarityImage) {
+    const pad = Math.round(Math.min(w, h) * 0.16);
+    const r = containFit(rarityImage.width, rarityImage.height, { x: x + pad, y: y + pad, w: w - 2 * pad, h: h - 2 * pad });
+    g.drawImage(rarityImage, r.x, r.y, r.w, r.h);
+  } else {
+    // Fallback diamond emblem when rarity asset is unavailable.
+    const r = Math.min(w, h) * 0.28;
+    g.beginPath();
+    g.moveTo(cx, cy - r);
+    g.lineTo(cx + r * 0.85, cy);
+    g.lineTo(cx, cy + r);
+    g.lineTo(cx - r * 0.85, cy);
+    g.closePath();
+    g.fillStyle = color;
+    g.fill();
+    g.lineWidth = 2;
+    g.strokeStyle = '#ffffff';
+    g.stroke();
+  }
+  g.restore();
 }
 
 function drawTag(g, tile, symbol, scale) {
@@ -162,7 +231,13 @@ export function createBoardRenderer({
       .update(JSON.stringify([
         config.grid.cellSize,
         board.cols, board.rows,
-        board.items.map(i => [i.idx, i.x, i.y, i.w, i.h, i.revealed ? i.item.id : null]),
+        board.items.map(i => [
+          i.idx, i.revealSeq ?? null,
+          Boolean(i.sizeRevealed), Boolean(i.rarityRevealed), Boolean(i.revealed),
+          i.x ?? null, i.y ?? null, i.w ?? null, i.h ?? null,
+          i.rarity ?? null, i.rarityCell ?? null,
+          i.revealed ? i.item.id : null,
+        ]),
         (result?.swaps ?? []).map(s => s.idx),
       ]))
       .digest('hex');
@@ -180,18 +255,27 @@ export function createBoardRenderer({
     const unknown = await store.unknown();
 
     for (const tile of computeLayout(board, { cellSize, gap: config.render.tileGap })) {
-      const symbol = itemSymbol(tile.idx);
+      const symbol = itemSymbol(tile.revealSeq);
       if (tile.revealed) {
-        const [art, badge] = await Promise.all([
-          store.item(pool.byId.get(tile.item.id)),
-          store.rarity(tile.item.rarity),
-        ]);
-        drawRevealedTile(g, tile, art, badge, symbol, config);
+        const art = await store.item(pool.byId.get(tile.item.id));
+        drawRevealedTile(g, tile, art, symbol, config);
       } else {
         drawHiddenTile(g, tile, unknown, cellSize);
+        if (tile.rarityRevealed && tile.rarityCell) {
+          const rarityImg = await store.rarity(tile.rarity);
+          drawRarityHint(g, tile.rarityCell, tile.rarity, rarityImg, cellSize, config.render.tileGap);
+        }
       }
-      drawBorder(g, tile, swapped.has(tile.idx));
+      drawBorder(g, tile);
+      if (swapped.has(tile.idx)) drawSwapClover(g, tile);
       drawTag(g, tile, symbol, config.render.tagScale);
+    }
+
+    for (const it of board.items) {
+      if (!it.revealed && !it.sizeRevealed && it.rarityRevealed && it.rarityCell) {
+        const rarityImg = await store.rarity(it.rarity);
+        drawRarityHint(g, it.rarityCell, it.rarity, rarityImg, cellSize, config.render.tileGap);
+      }
     }
     return canvas.encode('png');
   }

@@ -18,7 +18,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { loadImage } from '@napi-rs/canvas';
 import { AUCTION_CONFIG } from '../src/modules/auction/core/config.js';
-import { RARITIES, buildPlaceholderPool } from '../src/modules/auction/core/pool.js';
+import { buildPlaceholderPool } from '../src/modules/auction/core/pool.js';
 
 function parseArgs(argv) {
   const out = { assets: process.env.AUCTION_ASSET_DIR ?? 'assets', strict: 0 };
@@ -60,11 +60,6 @@ await inspect('auction/board-background.png', img =>
 
 await inspect('auction/unknown.png', img =>
   img.width !== cellSize || img.height !== cellSize ? `${img.width}x${img.height}, expected ${cellSize}x${cellSize}` : null);
-
-for (const rarity of RARITIES) {
-  await inspect(`rarity/${rarity}.png`, img =>
-    Math.max(img.width, img.height) > 128 ? `${img.width}x${img.height} is larger than 128px for a badge` : null);
-}
 
 // NOTE: swap buildPlaceholderPool() for the authored item table once it exists.
 const pool = buildPlaceholderPool();

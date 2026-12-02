@@ -56,37 +56,53 @@ const json = payload => JSON.stringify(payload.embeds.map(e => e.toJSON()));
 const buttonsOf = payload => payload.components.flatMap(row => row.toJSON().components);
 
 describe('text board', () => {
-  it('draws a full 10x8 grid with one symbol per item and no empty cells', async () => {
+  it('starts with an empty 12x10 grid and no legend items', async () => {
     const env = setup();
     const id = await startAuction(env);
     const { board } = env.runner.getView(id, A).auction;
 
     const lines = renderBoardGrid(board).split('\n');
-    expect(lines).toHaveLength(8);
-    for (const line of lines) expect(line).toHaveLength(19); // 10 cells + 9 spaces
+    expect(lines).toHaveLength(10);
+    for (const line of lines) expect(line).toHaveLength(23); // 12 cells + 11 spaces
     const cells = lines.flatMap(l => l.split(' '));
-    expect(cells).not.toContain('.');
-    expect(new Set(cells)).toEqual(new Set(board.items.map(i => itemSymbol(i.idx))));
-
-    for (const it of board.items) {
-      const area = cells.filter(c => c === itemSymbol(it.idx)).length;
-      expect(area).toBe(it.w * it.h);
-    }
+    expect(new Set(cells)).toEqual(new Set(['.']));
+    expect(renderLegend(board)).toBe('No items revealed yet.');
   });
 
-  it('legend names only revealed items and shows only the footprint of hidden ones', async () => {
+  it('reveals size, rarity, or full items progressively and numbers by reveal order', async () => {
     const env = setup();
     const id = await startAuction(env);
     await runUntil(env, id, v => v.stage === 'bidding');
     const { board } = env.runner.getView(id, A).auction;
     const legend = renderLegend(board).split('\n');
+    const visible = board.items.filter(i => i.sizeRevealed || i.rarityRevealed || i.revealed);
 
-    expect(legend).toHaveLength(board.items.length);
-    board.items.forEach((it, i) => {
+    expect(visible.length).toBeGreaterThan(0);
+    expect(legend).toHaveLength(visible.length);
+    const sorted = [...visible].sort((a, b) => a.revealSeq - b.revealSeq);
+    sorted.forEach((it, i) => {
+      expect(it.revealSeq).toBe(i);
       if (it.revealed) expect(legend[i]).toContain(it.item.name);
-      else expect(legend[i]).toMatch(/^\S {2}\?\?\? · \dx\d$|^\S {2}\?\?\? · \d×\d$/);
+      else if (it.rarityRevealed) expect(legend[i]).toContain(it.rarity);
+      else expect(legend[i]).toMatch(/^\S {2}\?\?\? · \d×\d$/);
     });
     expect(board.items.some(i => !i.revealed)).toBe(true);
+  });
+
+  it('reveals all bids after a round closes while hiding current-round bids during bidding', async () => {
+    const env = setup();
+    const id = await startAuction(env);
+    await runUntil(env, id, v => v.stage === 'bidding');
+
+    const bidRes = await env.runner.bid(id, A, 50);
+    expect(bidRes.ok).toBe(true);
+    const duringBidding = env.runner.getView(id, B);
+    expect(duringBidding.auction.seats.find(s => s.id === A).bid).toBe(0);
+
+    await runUntil(env, id, v => v.stage === 'reveal_wait' && v.round === 1);
+    const afterClose = env.runner.getView(id, B);
+    expect(afterClose.auction.seats.find(s => s.id === A).bid).toBe(50);
+    expect(json(buildPayload(afterClose))).toContain('50');
   });
 });
 
@@ -116,7 +132,7 @@ describe('messages', () => {
     expect(buttonsOf(bidding).find(b => b.custom_id.startsWith('auction:bid')).disabled).toBe(false);
 
     const text = json(bidding);
-    expect(text).toContain('[BOT]');
+    expect(text).not.toContain('[BOT]');
     expect(text).toContain(`<@${A}>`);
     for (const it of view.auction.board.items.filter(i => !i.revealed)) {
       const hiddenName = ctx.pool.byId.get(JSON.parse(env.db.prepare('SELECT state_json FROM auctions WHERE id = ?').get(id).state_json).board.items[it.idx].itemId).name;
@@ -319,10 +335,10 @@ describe('auction handler', () => {
 
     const low = modalSubmit(id, '110');
     await auctionHandler.handleComponent(low, {}, env.db);
-    expect(replyText(low)).toBe('A raise must be at least 20 chips.');
+    expect(replyText(low)).toBe('You can submit only one bid each round.');
   });
 
-  it('My Status shows your own bid, free chips, private Luck and the next minimum', async () => {
+  it('My Status shows your own bid, free chips, private Luck and submitted-round state', async () => {
     const id = await startAuction(env);
     await runUntil(env, id, v => v.stage === 'bidding');
     await env.runner.bid(id, A, 100);
@@ -333,7 +349,7 @@ describe('auction handler', () => {
     expect(text).toContain('Current bid: `100`');
     expect(text).toContain('Free chips: `900`');
     expect(text).toContain('Luck (private)');
-    expect(text).toContain('Next minimum bid: `120`');
+    expect(text).toContain('bid submitted');
   });
 
   it('does not claim components that are not its own', async () => {

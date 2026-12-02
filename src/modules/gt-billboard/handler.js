@@ -1,5 +1,5 @@
 import { SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder, ModalBuilder, TextInputBuilder, TextInputStyle } from 'discord.js';
-import { searchItems, isValidItem, getCatalogInfo } from './catalog/item-search.js';
+import { searchItems, resolveItemName, getCatalogInfo } from './catalog/item-search.js';
 import {
   getActiveBillboard,
   getBillboard,
@@ -24,7 +24,7 @@ import {
   handleOfferCancel,
 } from './offer-builder.js';
 
-export const commands = [
+const billboardCommands = [
   new SlashCommandBuilder()
     .setName('gt-billboard')
     .setDescription('Growtopia marketplace billboard')
@@ -60,10 +60,21 @@ export const commands = [
       .addStringOption(o => o.setName('id').setDescription('Transaction ID').setRequired(true))),
 ].map(c => c.toJSON());
 
+// Kept loaded only to give existing public buttons a clear temporary-unavailable response.
+// An empty command list removes the slash commands at the next Discord registration sync.
+const BILLBOARD_ENABLED = false;
+export const commands = BILLBOARD_ENABLED ? billboardCommands : [];
+const DISABLED_MESSAGE = 'GT Billboard is temporarily unavailable.';
+
 // ── Command router ────────────────────────────────────────────────────────────
 
 export async function handleCommand(interaction, db) {
   const { commandName } = interaction;
+
+  if (!BILLBOARD_ENABLED && (commandName === 'gt-billboard' || commandName === 'gt-transaction')) {
+    await interaction.reply({ content: DISABLED_MESSAGE, ephemeral: true });
+    return;
+  }
 
   if (commandName === 'gt-billboard') {
     const sub = interaction.options.getSubcommand();
@@ -88,6 +99,11 @@ export async function handleComponent(interaction, client, db) {
   const id = interaction.customId ?? '';
   if (!id.startsWith('gtb:') && !id.startsWith('gtt:')) return false;
 
+  if (!BILLBOARD_ENABLED) {
+    await interaction.reply({ content: DISABLED_MESSAGE, ephemeral: true });
+    return true;
+  }
+
   if (interaction.isButton()) {
     if (id.startsWith('gtb:type:'))      return handleTypeSelect(interaction, db, id);
     if (id.startsWith('gtb:method:'))    return handleMethodSelect(interaction, db, id);
@@ -109,10 +125,12 @@ export async function handleComponent(interaction, client, db) {
   }
 
   if (interaction.isStringSelectMenu()) {
+    if (id.startsWith('gtb:item_select:')) return handleItemSelect(interaction, db, id);
     if (id.startsWith('gtt:ob:sel:'))    return handleListingSelect(interaction, db, id);
   }
 
   if (interaction.isModalSubmit()) {
+    if (id.startsWith('gtb:modal:item_search:')) return handleItemSearchSubmit(interaction, db, id);
     if (id.startsWith('gtb:modal:item:'))    return handleItemModalSubmit(interaction, db, id);
     if (id.startsWith('gtb:modal:world:'))   return handleWorldModalSubmit(interaction, db, id);
     if (id.startsWith('gtt:ob:qty:'))        return handleQuantitySubmit(interaction, db, id);
@@ -128,6 +146,7 @@ export async function handleComponent(interaction, client, db) {
 }
 
 export async function onReady(client, db) {
+  if (!BILLBOARD_ENABLED) return;
   const info = getCatalogInfo();
   console.log(`[gt-billboard] Catalog: ${info.count} items (source: ${info.source ?? 'wiki'})`);
 }
@@ -135,6 +154,7 @@ export async function onReady(client, db) {
 // ── Autocomplete ──────────────────────────────────────────────────────────────
 
 export async function handleAutocomplete(interaction) {
+  if (!BILLBOARD_ENABLED) return false;
   const focused = interaction.options.getFocused(true);
   if (focused.name === 'item_name') {
     const results = searchItems(focused.value).map(name => ({ name, value: name }));
@@ -182,20 +202,48 @@ async function handleTypeSelect(interaction, db, customId) {
     return true;
   }
 
-  // Create draft billboard
-  const billboardId = createBillboard(db, {
-    guildId: interaction.guildId,
-    discordUserId: interaction.user.id,
-    type,
-    negotiationMode: 'flexible',
-    transactionMethod: 'trade',
-  });
+  // A double-click can race past the active-draft check above. Reuse the winning draft.
+  let billboardId;
+  try {
+    billboardId = createBillboard(db, {
+      guildId: interaction.guildId,
+      discordUserId: interaction.user.id,
+      type,
+      negotiationMode: 'flexible',
+      transactionMethod: 'trade',
+    });
+  } catch (err) {
+    if (err?.code !== 'SQLITE_CONSTRAINT_UNIQUE') throw err;
+    const draft = getActiveBillboard(db, interaction.guildId, interaction.user.id, type);
+    if (draft) {
+      await interaction.update({
+        embeds: [buildDraftEmbed(db, draft.id, type)],
+        components: buildDraftComponents(db, draft.id, getListings(db, draft.id)),
+      });
+      return true;
+    }
+
+    // The initial schema enforced one row per owner/type, including closed rows.
+    // Reuse that retired row as the next draft rather than exposing its SQLite constraint.
+    const retired = db.prepare(`
+      SELECT * FROM gt_billboards
+      WHERE guild_id = ? AND discord_user_id = ? AND type = ? AND status IN ('closed', 'expired')
+      LIMIT 1
+    `).get(interaction.guildId, interaction.user.id, type);
+    if (!retired) throw err;
+    clearListings(db, retired.id);
+    updateBillboard(db, retired.id, {
+      status: 'draft', negotiation_mode: 'flexible', transaction_method: 'trade',
+      world_name: null, world_note: null, channel_id: null, message_id: null,
+    });
+    billboardId = retired.id;
+  }
 
   logEvent(db, { billboardId, eventType: 'billboard_created', actorDiscordId: interaction.user.id });
 
   await interaction.update({
     embeds: [buildDraftEmbed(db, billboardId, type)],
-    components: buildDraftComponents(billboardId, []),
+    components: buildDraftComponents(db, billboardId, []),
   });
   return true;
 }
@@ -226,43 +274,43 @@ function buildDraftEmbed(db, billboardId, type) {
     .setFooter({ text: `ID: ${billboardId}` });
 }
 
-function buildDraftComponents(billboardId, listings) {
+function buildDraftComponents(db, billboardId, listings) {
   const canPublish = listings.length > 0;
 
   const row1 = new ActionRowBuilder().addComponents(
     new ButtonBuilder()
       .setCustomId(`gtb:add_item:${billboardId}`)
-      .setLabel('+ Add Item')
+      .setLabel('Search & Add Item')
       .setStyle(ButtonStyle.Secondary),
     new ButtonBuilder()
       .setCustomId(`gtb:world:${billboardId}`)
-      .setLabel('Set World')
+      .setLabel('Set Meeting World')
       .setStyle(ButtonStyle.Secondary),
   );
 
   const row2 = new ActionRowBuilder().addComponents(
     new ButtonBuilder()
       .setCustomId(`gtb:method:vending_machine:${billboardId}`)
-      .setLabel('Vending Machine')
-      .setStyle(ButtonStyle.Secondary),
+      .setLabel('Delivery: Vending Machine')
+      .setStyle(getBillboard(db, billboardId).transaction_method === 'vending_machine' ? ButtonStyle.Primary : ButtonStyle.Secondary),
     new ButtonBuilder()
       .setCustomId(`gtb:method:trade:${billboardId}`)
-      .setLabel('Trade')
-      .setStyle(ButtonStyle.Secondary),
+      .setLabel('Delivery: Trade')
+      .setStyle(getBillboard(db, billboardId).transaction_method === 'trade' ? ButtonStyle.Primary : ButtonStyle.Secondary),
     new ButtonBuilder()
       .setCustomId(`gtb:neg:flexible:${billboardId}`)
-      .setLabel('Flexible')
-      .setStyle(ButtonStyle.Secondary),
+      .setLabel('Offers Welcome')
+      .setStyle(getBillboard(db, billboardId).negotiation_mode === 'flexible' ? ButtonStyle.Primary : ButtonStyle.Secondary),
     new ButtonBuilder()
       .setCustomId(`gtb:neg:firm:${billboardId}`)
-      .setLabel('Firm')
-      .setStyle(ButtonStyle.Secondary),
+      .setLabel('Price Is Firm')
+      .setStyle(getBillboard(db, billboardId).negotiation_mode === 'firm' ? ButtonStyle.Primary : ButtonStyle.Secondary),
   );
 
   const row3 = new ActionRowBuilder().addComponents(
     new ButtonBuilder()
       .setCustomId(`gtb:publish:${billboardId}`)
-      .setLabel('✅ Publish')
+      .setLabel('Publish Billboard')
       .setStyle(ButtonStyle.Success)
       .setDisabled(!canPublish),
     new ButtonBuilder()
@@ -289,7 +337,7 @@ async function handleMethodSelect(interaction, db, customId) {
   const listings = getListings(db, billboardId);
   await interaction.update({
     embeds: [buildDraftEmbed(db, billboardId, billboard.type)],
-    components: buildDraftComponents(billboardId, listings),
+    components: buildDraftComponents(db, billboardId, listings),
   });
   return true;
 }
@@ -307,7 +355,7 @@ async function handleNegSelect(interaction, db, customId) {
   const listings = getListings(db, billboardId);
   await interaction.update({
     embeds: [buildDraftEmbed(db, billboardId, billboard.type)],
-    components: buildDraftComponents(billboardId, listings),
+    components: buildDraftComponents(db, billboardId, listings),
   });
   return true;
 }
@@ -319,45 +367,86 @@ async function handleAddItemPrompt(interaction, db, customId) {
   if (!billboard || billboard.discord_user_id !== interaction.user.id) return false;
 
   const modal = new ModalBuilder()
-    .setCustomId(`gtb:modal:item:${billboardId}`)
-    .setTitle('Add Item to Billboard')
+    .setCustomId(`gtb:modal:item_search:${billboardId}`)
+    .setTitle('Search the Item Catalog')
     .addComponents(
       new ActionRowBuilder().addComponents(
         new TextInputBuilder()
-          .setCustomId('item_name')
-          .setLabel('Item name (exact, from catalog)')
+          .setCustomId('query')
+          .setLabel('Item name or keyword')
           .setStyle(TextInputStyle.Short)
           .setRequired(true)
-          .setPlaceholder('e.g. Dirt, Diamond Lock, Lava Seed'),
-      ),
-      new ActionRowBuilder().addComponents(
-        new TextInputBuilder()
-          .setCustomId('quantity')
-          .setLabel('Quantity (number, or type "tons")')
-          .setStyle(TextInputStyle.Short)
-          .setRequired(true)
-          .setPlaceholder('e.g. 100 or tons'),
-      ),
-      new ActionRowBuilder().addComponents(
-        new TextInputBuilder()
-          .setCustomId('pricing')
-          .setLabel('Price (e.g. 5 WL/item, 2 items/WL, open)')
-          .setStyle(TextInputStyle.Short)
-          .setRequired(true)
-          .setPlaceholder('5 WL/item  |  2/WL  |  open'),
-      ),
-      new ActionRowBuilder().addComponents(
-        new TextInputBuilder()
-          .setCustomId('note')
-          .setLabel('Note (optional)')
-          .setStyle(TextInputStyle.Short)
-          .setRequired(false)
-          .setMaxLength(100),
+          .setPlaceholder('e.g. dirt, diamond lock, lava seed'),
       ),
     );
 
   await interaction.showModal(modal);
   return true;
+}
+
+async function handleItemSearchSubmit(interaction, db, customId) {
+  const billboardId = customId.split(':')[3];
+  const billboard = getBillboard(db, billboardId);
+  if (!billboard || billboard.discord_user_id !== interaction.user.id) return false;
+
+  const results = searchItems(interaction.fields.getTextInputValue('query'));
+  if (results.length === 0) {
+    await interaction.reply({ content: 'No catalog items matched that search. Try a shorter keyword.', ephemeral: true });
+    return true;
+  }
+
+  const menu = new StringSelectMenuBuilder()
+    .setCustomId(`gtb:item_select:${billboardId}`)
+    .setPlaceholder('Choose an item from the catalog')
+    .addOptions(results.map(name => ({ label: name.slice(0, 100), value: name })));
+  await interaction.reply({
+    content: `Found ${results.length} matching item${results.length === 1 ? '' : 's'}.`,
+    components: [new ActionRowBuilder().addComponents(menu)],
+    ephemeral: true,
+  });
+  return true;
+}
+
+async function handleItemSelect(interaction, db, customId) {
+  const billboardId = customId.split(':')[2];
+  const billboard = getBillboard(db, billboardId);
+  if (!billboard || billboard.discord_user_id !== interaction.user.id) return false;
+
+  const itemName = resolveItemName(interaction.values[0]);
+  if (!itemName) {
+    await interaction.reply({ content: 'That catalog item is no longer available. Search again.', ephemeral: true });
+    return true;
+  }
+  await interaction.showModal(buildItemDetailsModal(billboardId, itemName));
+  return true;
+}
+
+function buildItemDetailsModal(billboardId, itemName) {
+  return new ModalBuilder()
+    .setCustomId(`gtb:modal:item:${billboardId}`)
+    .setTitle('Add Item to Billboard')
+    .addComponents(
+      new ActionRowBuilder().addComponents(
+        new TextInputBuilder().setCustomId('item_name').setLabel('Catalog item').setStyle(TextInputStyle.Short)
+          .setValue(itemName).setRequired(true),
+      ),
+      new ActionRowBuilder().addComponents(
+        new TextInputBuilder().setCustomId('quantity').setLabel('Quantity (number, or "tons")').setStyle(TextInputStyle.Short)
+          .setPlaceholder('e.g. 100 or tons').setRequired(true),
+      ),
+      new ActionRowBuilder().addComponents(
+        new TextInputBuilder().setCustomId('price_amount').setLabel('Price amount (blank = open offer)').setStyle(TextInputStyle.Short)
+          .setPlaceholder('e.g. 5').setRequired(false),
+      ),
+      new ActionRowBuilder().addComponents(
+        new TextInputBuilder().setCustomId('price_currency').setLabel('Currency (WL, DL, or BGL; default WL)').setStyle(TextInputStyle.Short)
+          .setPlaceholder('WL').setRequired(false).setMaxLength(3),
+      ),
+      new ActionRowBuilder().addComponents(
+        new TextInputBuilder().setCustomId('note').setLabel('Note (optional)').setStyle(TextInputStyle.Short)
+          .setRequired(false).setMaxLength(100),
+      ),
+    );
 }
 
 async function handleItemModalSubmit(interaction, db, customId) {
@@ -369,13 +458,33 @@ async function handleItemModalSubmit(interaction, db, customId) {
     return true;
   }
 
-  const itemName  = interaction.fields.getTextInputValue('item_name').trim();
-  const qtyRaw    = interaction.fields.getTextInputValue('quantity').trim().toLowerCase();
-  const pricingRaw = interaction.fields.getTextInputValue('pricing').trim().toLowerCase();
-  const note      = interaction.fields.getTextInputValue('note').trim() || null;
+  const value = id => {
+    try {
+      return interaction.fields.getTextInputValue(id);
+    } catch {
+      return null;
+    }
+  };
+  const itemInput = value('item_name');
+  const quantityInput = value('quantity');
+  const amountInput = value('price_amount');
+  const currencyInput = value('price_currency');
+  if ([itemInput, quantityInput, amountInput, currencyInput].some(v => v === null)) {
+    await interaction.reply({
+      content: 'This item form is out of date. Close it, then use **Search & Add Item** again.',
+      ephemeral: true,
+    });
+    return true;
+  }
+
+  const itemName = resolveItemName(itemInput);
+  const qtyRaw = quantityInput.trim().toLowerCase();
+  const amountRaw = amountInput.trim();
+  const currencyRaw = currencyInput.trim().toUpperCase();
+  const note = value('note')?.trim() || null;
 
   // Validate item name
-  if (!isValidItem(itemName)) {
+  if (!itemName) {
     await interaction.reply({
       content: `❌ **${itemName}** is not a recognized Growtopia item. Check the spelling.`,
       ephemeral: true,
@@ -394,11 +503,10 @@ async function handleItemModalSubmit(interaction, db, customId) {
     return true;
   }
 
-  // Parse pricing
-  const parsed = parsePricing(pricingRaw);
+  const parsed = parseStructuredPrice(amountRaw, currencyRaw);
   if (!parsed) {
     await interaction.reply({
-      content: '❌ Could not parse price. Use formats like `5 WL/item`, `2/WL`, or `open`.',
+      content: '❌ Price must be a positive whole number. Currency must be WL, DL, or BGL.',
       ephemeral: true,
     });
     return true;
@@ -421,9 +529,19 @@ async function handleItemModalSubmit(interaction, db, customId) {
   const updatedListings = getListings(db, billboardId);
   await interaction.update({
     embeds: [buildDraftEmbed(db, billboardId, billboard.type)],
-    components: buildDraftComponents(billboardId, updatedListings),
+    components: buildDraftComponents(db, billboardId, updatedListings),
   });
   return true;
+}
+
+function parseStructuredPrice(amountRaw, currencyRaw) {
+  if (!amountRaw) return { mode: 'open', amount: null, currency: null };
+  if (!/^\d+$/.test(amountRaw)) return null;
+  const amount = Number(amountRaw);
+  if (!Number.isSafeInteger(amount) || amount <= 0) return null;
+  const currency = currencyRaw || 'WL';
+  if (!['WL', 'DL', 'BGL'].includes(currency)) return null;
+  return { mode: 'wl_per_item', amount, currency };
 }
 
 async function handleRemoveItem(interaction, db, customId) {
@@ -439,13 +557,13 @@ async function handleRemoveItem(interaction, db, customId) {
   const listings = getListings(db, billboardId);
   await interaction.update({
     embeds: [buildDraftEmbed(db, billboardId, billboard.type)],
-    components: buildDraftComponents(billboardId, listings),
+    components: buildDraftComponents(db, billboardId, listings),
   });
   return true;
 }
 
 async function handleWorldPrompt(interaction, db, customId) {
-  const billboardId = customId.split(':')[1];
+  const billboardId = customId.split(':')[2];
 
   const billboard = getBillboard(db, billboardId);
   if (!billboard || billboard.discord_user_id !== interaction.user.id) return false;
@@ -495,7 +613,7 @@ async function handleWorldModalSubmit(interaction, db, customId) {
   const listings = getListings(db, billboardId);
   await interaction.update({
     embeds: [buildDraftEmbed(db, billboardId, billboard.type)],
-    components: buildDraftComponents(billboardId, listings),
+    components: buildDraftComponents(db, billboardId, listings),
   });
   return true;
 }
@@ -720,42 +838,4 @@ async function handleCounterOffer(interaction, db, customId) {
 async function handleCounterModalSubmit(interaction, db, customId) {
   await interaction.reply({ content: '🔧 Counter submit — coming in Phase 4.', ephemeral: true });
   return true;
-}
-
-// ── Pricing parser ────────────────────────────────────────────────────────────
-
-/**
- * Parse a free-text pricing string into a structured object.
- * Supported formats:
- *   "5 WL/item" | "5 DL/item" | "5 BGL/item"  -> { mode: 'wl_per_item', amount: 5, currency: 'WL' }
- *   "2/WL" | "2 items/WL"                      -> { mode: 'per_wl', amount: 2 }
- *   "open"                                      -> { mode: 'open' }
- * @param {string} raw
- * @returns {{ mode: string, amount?: number, currency?: string }|null}
- */
-function parsePricing(raw) {
-  const s = raw.trim().toLowerCase();
-
-  if (s === 'open' || s === 'open offer') return { mode: 'open' };
-
-  // e.g. "5 wl/item" "5 dl/item" "5 bgl/item"
-  const perItemMatch = s.match(/^(\d+)\s*(wl|dl|bgl)\s*\/\s*item$/);
-  if (perItemMatch) {
-    return {
-      mode:     'wl_per_item',
-      amount:   parseInt(perItemMatch[1], 10),
-      currency: perItemMatch[2].toUpperCase(),
-    };
-  }
-
-  // e.g. "2/wl" "2 items/wl" "2 item/wl"
-  const perWLMatch = s.match(/^(\d+)\s*(?:items?)?\s*\/\s*wl$/);
-  if (perWLMatch) {
-    return {
-      mode:   'per_wl',
-      amount: parseInt(perWLMatch[1], 10),
-    };
-  }
-
-  return null;
 }

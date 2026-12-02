@@ -19,6 +19,9 @@ export const TX_TYPE = {
   AUCTION_BID_HOLD: 'auction_bid_hold',
   AUCTION_REFUND: 'auction_refund',
   STASH_SELL: 'stash_sell',
+  TRANSFER_OUT: 'transfer_out',
+  TRANSFER_IN: 'transfer_in',
+  OWNER_GRANT: 'owner_grant',
 };
 
 /**
@@ -189,6 +192,71 @@ export function claimDaily(db, guildId, discordUserId, interactionId, now = nowU
     );
 
     return { ok: true, reward, balanceAfter: updated.balance };
+  });
+}
+
+/**
+ * Transfer chips to another user atomically.
+ * - Regular members: deducts `amount` from sender and credits `amount` to recipient.
+ * - Bot owner (`isOwner: true`): credits `amount` to recipient without deducting from sender.
+ */
+export function transferChips(
+  db,
+  { guildId, fromDiscordId, toDiscordId, amount, isOwner = false, interactionId, now = nowUnix() }
+) {
+  if (!Number.isInteger(amount) || amount <= 0) {
+    return { ok: false, error: 'Amount must be a positive integer.' };
+  }
+  if (!isOwner && fromDiscordId === toDiscordId) {
+    return { ok: false, error: 'You cannot transfer chips to yourself.' };
+  }
+
+  return runImmediate(db, () => {
+    const recipient = ensureUserAccountInTx(db, guildId, toDiscordId, now);
+
+    if (isOwner) {
+      const credit = applyAccountDeltaInTx(db, {
+        guildId,
+        userId: recipient.id,
+        type: TX_TYPE.OWNER_GRANT,
+        delta: amount,
+        idempotencyKey: `owner_grant:${interactionId}`,
+        now,
+      });
+      if (!credit.ok) return credit;
+      return { ok: true, isOwner: true, amount, recipientBalanceAfter: credit.balanceAfter };
+    }
+
+    const sender = ensureUserAccountInTx(db, guildId, fromDiscordId, now);
+    const debit = applyAccountDeltaInTx(db, {
+      guildId,
+      userId: sender.id,
+      type: TX_TYPE.TRANSFER_OUT,
+      delta: -amount,
+      idempotencyKey: `transfer_out:${interactionId}`,
+      now,
+    });
+    if (!debit.ok) return debit;
+
+    const credit = applyAccountDeltaInTx(db, {
+      guildId,
+      userId: recipient.id,
+      type: TX_TYPE.TRANSFER_IN,
+      delta: amount,
+      idempotencyKey: `transfer_in:${interactionId}`,
+      now,
+    });
+    if (!credit.ok) {
+      throw new Error(credit.error || 'Transfer credit failed.');
+    }
+
+    return {
+      ok: true,
+      isOwner: false,
+      amount,
+      senderBalanceAfter: debit.balanceAfter,
+      recipientBalanceAfter: credit.balanceAfter,
+    };
   });
 }
 

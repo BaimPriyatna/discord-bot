@@ -1,0 +1,691 @@
+From ce0232f6245d72f5c057ce127f241dcb681f2468 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 29 Nov 2026 16:05:49 +0000
+Subject: [PATCH 2/4] Add stash and auction ledger economy (phase 2)
+
+Schema (created automatically by openDatabase, no migration needed):
+- stash_items: per-user item stacks with quantity and reserved
+  (CHECK reserved <= quantity)
+- auction_settlements: one row per settled/cancelled auction; the
+  exactly-once guard for settlement
+
+Ledger types: auction_bid_hold, auction_refund, stash_sell.
+
+src/modules/stash/database.js: addItemsInTx, getStash, getStashItem,
+sellFromStash (payout = floor(qty * value * sellRate), atomic, idempotent
+per interaction, never sells reserved items).
+
+src/modules/auction/economy.js:
+- holdBid: a bid is a ledger hold, a raise holds only the difference,
+  idempotent per (auction, user, bidSeq); refused after settlement
+- settleAuction: pays/refunds/awards in one transaction, verifies engine
+  result against actual holds (HOLD_MISMATCH, UNACCOUNTED_HOLD roll back)
+- cancelAuction: refunds every hold and marks the auction cancelled
+
+Tests: tests/stash.test.js (9), tests/auction-economy.test.js (12).
+---
+ src/modules/auction/economy.js | 156 ++++++++++++++++++++++
+ src/modules/stash/database.js  |  81 ++++++++++++
+ src/shared/database.js         |  17 +++
+ src/shared/transactions.js     |   3 +
+ tests/auction-economy.test.js  | 231 +++++++++++++++++++++++++++++++++
+ tests/stash.test.js            | 116 +++++++++++++++++
+ 6 files changed, 604 insertions(+)
+ create mode 100644 src/modules/auction/economy.js
+ create mode 100644 src/modules/stash/database.js
+ create mode 100644 tests/auction-economy.test.js
+ create mode 100644 tests/stash.test.js
+
+diff --git a/src/modules/auction/economy.js b/src/modules/auction/economy.js
+new file mode 100644
+index 0000000..f8d0998
+--- /dev/null
++++ b/src/modules/auction/economy.js
+@@ -0,0 +1,156 @@
++import { runImmediate, nowUnix } from '../../shared/database.js';
++import { applyAccountDeltaInTx, TX_TYPE } from '../../shared/transactions.js';
++import { addItemsInTx } from '../stash/database.js';
++
++/**
++ * Chip accounting for auctions, layered on the existing ledger.
++ *
++ * A bid is a HOLD: the chips leave `balance` through a ledger row (type auction_bid_hold,
++ * table_id = auction id) so they cannot be spent elsewhere. A raise holds only the difference.
++ * At settlement the winner's holds simply stay as the payment, every loser gets a full refund,
++ * and the won items land in the stash, all in one transaction guarded by auction_settlements.
++ * The engine's seat ids for humans are Discord user ids.
++ */
++
++const holdKey = (auctionId, discordUserId, bidSeq) => `auction_bid:${auctionId}:${discordUserId}:${bidSeq}`;
++const refundKey = (auctionId, discordUserId) => `auction_refund:${auctionId}:${discordUserId}`;
++
++function findUser(db, guildId, discordUserId) {
++  return db
++    .prepare('SELECT id, discord_user_id FROM users WHERE guild_id = ? AND discord_user_id = ?')
++    .get(guildId, discordUserId) ?? null;
++}
++
++/** Hold the difference of a new or raised bid. Idempotent per (auction, user, bidSeq). */
++export function holdBid(db, { guildId, discordUserId, auctionId, bidSeq, delta, now = nowUnix() }) {
++  if (!Number.isInteger(delta) || delta <= 0) return { ok: false, error: 'Invalid bid amount.' };
++
++  return runImmediate(db, () => {
++    // A stale bid arriving after settlement would hold chips that nothing ever refunds.
++    if (getAuctionSettlement(db, auctionId)) return { ok: false, error: 'Auction already settled.' };
++
++    const user = findUser(db, guildId, discordUserId);
++    if (!user) return { ok: false, error: 'Account not found.' };
++
++    return applyAccountDeltaInTx(db, {
++      guildId,
++      userId: user.id,
++      type: TX_TYPE.AUCTION_BID_HOLD,
++      delta: -delta,
++      tableId: auctionId,
++      idempotencyKey: holdKey(auctionId, discordUserId, bidSeq),
++      now,
++    });
++  });
++}
++
++/** Total chips currently held for a user in an auction (sum of hold rows). */
++export function getAuctionHeld(db, auctionId, userId) {
++  return db.prepare(`
++    SELECT COALESCE(-SUM(account_delta), 0) AS held
++    FROM chip_transactions
++    WHERE table_id = ? AND user_id = ? AND type = ?
++  `).get(auctionId, userId, TX_TYPE.AUCTION_BID_HOLD).held;
++}
++
++export function getAuctionSettlement(db, auctionId) {
++  return db.prepare('SELECT * FROM auction_settlements WHERE auction_id = ?').get(auctionId) ?? null;
++}
++
++function heldByUser(db, auctionId) {
++  return db.prepare(`
++    SELECT user_id AS userId, -SUM(account_delta) AS held
++    FROM chip_transactions
++    WHERE table_id = ? AND type = ?
++    GROUP BY user_id
++  `).all(auctionId, TX_TYPE.AUCTION_BID_HOLD);
++}
++
++function refundInTx(db, { guildId, auctionId, userId, discordUserId, amount, now }) {
++  const res = applyAccountDeltaInTx(db, {
++    guildId,
++    userId,
++    type: TX_TYPE.AUCTION_REFUND,
++    delta: amount,
++    tableId: auctionId,
++    idempotencyKey: refundKey(auctionId, discordUserId),
++    now,
++  });
++  if (!res.ok) throw new Error(res.error ?? 'REFUND_FAILED');
++  return { seatId: discordUserId, amount, balanceAfter: res.balanceAfter };
++}
++
++/**
++ * Settle a resolved auction exactly once.
++ * Integrity guards (a violation throws and rolls everything back):
++ *  - HOLD_MISMATCH: engine payment/refund differs from what the ledger actually holds
++ *  - UNACCOUNTED_HOLD: someone has holds the engine result neither paid nor refunded
++ */
++export function settleAuction(db, { auctionId, guildId, result, now = nowUnix() }) {
++  return runImmediate(db, () => {
++    if (getAuctionSettlement(db, auctionId)) {
++      return { ok: false, duplicate: true, error: 'Auction already settled.' };
++    }
++
++    const accounted = new Set();
++    let paid = null;
++
++    if (result.payment) {
++      const winner = findUser(db, guildId, result.payment.seatId);
++      if (!winner || getAuctionHeld(db, auctionId, winner.id) !== result.payment.amount) {
++        throw new Error('HOLD_MISMATCH');
++      }
++      accounted.add(winner.id);
++      paid = { seatId: result.payment.seatId, amount: result.payment.amount };
++    }
++
++    const refunded = [];
++    for (const refund of result.refunds) {
++      const user = findUser(db, guildId, refund.seatId);
++      if (!user || getAuctionHeld(db, auctionId, user.id) !== refund.amount) throw new Error('HOLD_MISMATCH');
++      accounted.add(user.id);
++      refunded.push(refundInTx(db, {
++        guildId, auctionId, userId: user.id, discordUserId: refund.seatId, amount: refund.amount, now,
++      }));
++    }
++
++    for (const row of heldByUser(db, auctionId)) {
++      if (!accounted.has(row.userId)) throw new Error('UNACCOUNTED_HOLD');
++    }
++
++    if (result.award.length > 0) {
++      const winner = findUser(db, guildId, result.payment.seatId);
++      addItemsInTx(db, winner.id, result.award, now);
++    }
++
++    db.prepare('INSERT INTO auction_settlements (auction_id, guild_id, outcome, settled_at) VALUES (?, ?, ?, ?)')
++      .run(auctionId, guildId, result.outcome, now);
++
++    return { ok: true, paid, refunded, awarded: result.award };
++  });
++}
++
++/**
++ * Abort an auction that cannot be resumed (lost state, cancelled lobby, unrecoverable restart):
++ * refund every hold in full and mark it settled as `cancelled`. Idempotent.
++ */
++export function cancelAuction(db, { auctionId, guildId, now = nowUnix() }) {
++  return runImmediate(db, () => {
++    if (getAuctionSettlement(db, auctionId)) {
++      return { ok: false, duplicate: true, error: 'Auction already settled.' };
++    }
++
++    const refunded = [];
++    for (const row of heldByUser(db, auctionId)) {
++      const user = db.prepare('SELECT id, discord_user_id FROM users WHERE id = ?').get(row.userId);
++      refunded.push(refundInTx(db, {
++        guildId, auctionId, userId: user.id, discordUserId: user.discord_user_id, amount: row.held, now,
++      }));
++    }
++
++    db.prepare('INSERT INTO auction_settlements (auction_id, guild_id, outcome, settled_at) VALUES (?, ?, ?, ?)')
++      .run(auctionId, guildId, 'cancelled', now);
++
++    return { ok: true, refunded };
++  });
++}
+diff --git a/src/modules/stash/database.js b/src/modules/stash/database.js
+new file mode 100644
+index 0000000..6de52d2
+--- /dev/null
++++ b/src/modules/stash/database.js
+@@ -0,0 +1,81 @@
++import { runImmediate, nowUnix } from '../../shared/database.js';
++import { applyAccountDeltaInTx, TX_TYPE } from '../../shared/transactions.js';
++
++/**
++ * Stash = per-guild item inventory, stored as stacks (user, item, quantity, reserved).
++ * `reserved` is the part locked by an open /offer; it can be neither sold nor offered again.
++ * Item values belong to the item definition, so callers pass the unit value when selling.
++ */
++
++const isPositiveInt = n => Number.isInteger(n) && n > 0;
++
++/** Add items inside the current transaction (e.g. auction settlement). */
++export function addItemsInTx(db, userId, items, now = nowUnix()) {
++  const upsert = db.prepare(`
++    INSERT INTO stash_items (user_id, item_id, quantity, reserved, updated_at)
++    VALUES (?, ?, ?, 0, ?)
++    ON CONFLICT(user_id, item_id) DO UPDATE
++      SET quantity = quantity + excluded.quantity, updated_at = excluded.updated_at
++  `);
++
++  for (const { itemId, quantity } of items) {
++    if (!itemId || !isPositiveInt(quantity)) throw new Error('INVALID_STASH_ITEM');
++    upsert.run(userId, itemId, quantity, now);
++  }
++}
++
++/** All stacks of a user, with the sellable amount (`available`). */
++export function getStash(db, userId) {
++  return db.prepare(`
++    SELECT item_id AS itemId, quantity, reserved, quantity - reserved AS available
++    FROM stash_items
++    WHERE user_id = ?
++    ORDER BY item_id
++  `).all(userId);
++}
++
++export function getStashItem(db, userId, itemId) {
++  return db.prepare(`
++    SELECT item_id AS itemId, quantity, reserved, quantity - reserved AS available
++    FROM stash_items
++    WHERE user_id = ? AND item_id = ?
++  `).get(userId, itemId) ?? null;
++}
++
++/**
++ * Sell part of a stack for chips: quantity * unitValue * sellRate (rounded down).
++ * Atomic and idempotent per interaction: retrying the same interaction never pays twice.
++ */
++export function sellFromStash(
++  db,
++  { guildId, userId, itemId, quantity, unitValue, sellRate = 1, interactionId, now = nowUnix() }
++) {
++  if (!isPositiveInt(quantity)) return { ok: false, reason: 'invalid_quantity', error: 'Invalid quantity.' };
++  if (!Number.isInteger(unitValue) || unitValue < 0) throw new Error('INVALID_UNIT_VALUE');
++  if (!interactionId) throw new Error('INTERACTION_ID_REQUIRED');
++
++  const idempotencyKey = `stash_sell:${interactionId}`;
++
++  return runImmediate(db, () => {
++    const dup = db.prepare('SELECT id FROM chip_transactions WHERE idempotency_key = ?').get(idempotencyKey);
++    if (dup) return { ok: false, duplicate: true, error: 'This sale has already been processed.' };
++
++    const row = getStashItem(db, userId, itemId);
++    if (!row || row.available < quantity) {
++      return { ok: false, reason: 'insufficient_items', error: 'Not enough items available to sell.' };
++    }
++
++    const payout = Math.floor(quantity * unitValue * sellRate);
++
++    db.prepare('UPDATE stash_items SET quantity = quantity - ?, updated_at = ? WHERE user_id = ? AND item_id = ?')
++      .run(quantity, now, userId, itemId);
++    db.prepare('DELETE FROM stash_items WHERE user_id = ? AND item_id = ? AND quantity = 0').run(userId, itemId);
++
++    const credit = applyAccountDeltaInTx(db, {
++      guildId, userId, type: TX_TYPE.STASH_SELL, delta: payout, idempotencyKey, now,
++    });
++    if (!credit.ok) throw new Error(credit.error ?? 'STASH_SELL_FAILED'); // rolls the whole sale back
++
++    return { ok: true, payout, sold: quantity, balanceAfter: credit.balanceAfter };
++  });
++}
+diff --git a/src/shared/database.js b/src/shared/database.js
+index a75c701..2e0fb2d 100644
+--- a/src/shared/database.js
++++ b/src/shared/database.js
+@@ -41,6 +41,23 @@ CREATE TABLE IF NOT EXISTS chip_transactions (
+   created_at INTEGER NOT NULL
+ );
+ 
++CREATE TABLE IF NOT EXISTS stash_items (
++  user_id TEXT NOT NULL REFERENCES users(id),
++  item_id TEXT NOT NULL,
++  quantity INTEGER NOT NULL CHECK(quantity >= 0),
++  reserved INTEGER NOT NULL DEFAULT 0 CHECK(reserved >= 0),
++  updated_at INTEGER NOT NULL,
++  PRIMARY KEY (user_id, item_id),
++  CHECK(reserved <= quantity)
++);
++
++CREATE TABLE IF NOT EXISTS auction_settlements (
++  auction_id TEXT PRIMARY KEY,
++  guild_id TEXT NOT NULL REFERENCES guilds(guild_id),
++  outcome TEXT NOT NULL,
++  settled_at INTEGER NOT NULL
++);
++
+ CREATE TABLE IF NOT EXISTS tables (
+   id TEXT PRIMARY KEY,
+   guild_id TEXT NOT NULL REFERENCES guilds(guild_id),
+diff --git a/src/shared/transactions.js b/src/shared/transactions.js
+index f267c3e..b6b782b 100644
+--- a/src/shared/transactions.js
++++ b/src/shared/transactions.js
+@@ -16,6 +16,9 @@ export const TX_TYPE = {
+   BUCKSHOT_BET: 'buckshot_bet',
+   BUCKSHOT_WIN: 'buckshot_win',
+   BUCKSHOT_REFUND: 'buckshot_refund',
++  AUCTION_BID_HOLD: 'auction_bid_hold',
++  AUCTION_REFUND: 'auction_refund',
++  STASH_SELL: 'stash_sell',
+ };
+ 
+ /**
+diff --git a/tests/auction-economy.test.js b/tests/auction-economy.test.js
+new file mode 100644
+index 0000000..061cda4
+--- /dev/null
++++ b/tests/auction-economy.test.js
+@@ -0,0 +1,231 @@
++import { describe, it, expect, beforeEach } from 'vitest';
++import { openDatabase } from '../src/shared/database.js';
++import { getOrCreateUser, verifyUserLedgerInvariant, TX_TYPE } from '../src/shared/transactions.js';
++import { getStash } from '../src/modules/stash/database.js';
++import {
++  holdBid, getAuctionHeld, getAuctionSettlement, settleAuction, cancelAuction,
++} from '../src/modules/auction/economy.js';
++import { createAuctionContext } from '../src/modules/auction/core/pool.js';
++import { createRng } from '../src/modules/auction/core/rng.js';
++import { createAuction, startRound, placeBid, resolveAuction } from '../src/modules/auction/core/engine.js';
++
++const ctx = createAuctionContext();
++const guildId = '100000000000000001';
++const A = '200000000000000001';
++const B = '200000000000000002';
++
++describe('auction economy (ledger holds, settlement, stash award)', () => {
++  let db;
++  let users;
++
++  beforeEach(() => {
++    db = openDatabase(':memory:');
++    users = { [A]: getOrCreateUser(db, guildId, A, 1000), [B]: getOrCreateUser(db, guildId, B, 1000) };
++  });
++
++  const balanceOf = id => db.prepare('SELECT balance FROM users WHERE id = ?').get(users[id].id).balance;
++  const checkInvariants = () => {
++    for (const id of [A, B]) expect(verifyUserLedgerInvariant(db, users[id].id)).toBe(true);
++  };
++
++  /** Engine auction with the two humans; every accepted bid is held in the ledger. */
++  function startAuction(seed, ids = [A, B]) {
++    const rng = createRng(seed);
++    const state = createAuction({
++      id: `auction-${seed}`,
++      tier: 'bronze',
++      humans: ids.map(id => ({ id, name: id, luck: 0, funds: balanceOf(id) })),
++      ctx,
++      rng,
++    });
++    startRound(ctx, state);
++    return { state, rng };
++  }
++
++  function bid(state, seatId, amount) {
++    const placed = placeBid(ctx, state, seatId, amount);
++    expect(placed.ok).toBe(true);
++    const hold = holdBid(db, {
++      guildId, discordUserId: seatId, auctionId: state.id, bidSeq: placed.seq, delta: placed.delta,
++    });
++    expect(hold.ok).toBe(true);
++  }
++
++  const finish = (state, rng) => {
++    state.phase = 'ended';
++    return resolveAuction(ctx, state, rng);
++  };
++  const clearBots = state => state.seats.filter(s => s.kind === 'bot').forEach(s => { s.bid = 0; });
++
++  describe('holds', () => {
++    it('a raise holds only the difference and the ledger stays consistent', () => {
++      const { state } = startAuction('hold');
++      bid(state, A, 100);
++      expect(balanceOf(A)).toBe(900);
++      bid(state, A, 150);
++      expect(balanceOf(A)).toBe(850);
++      bid(state, A, 200);
++      expect(balanceOf(A)).toBe(800);
++
++      expect(getAuctionHeld(db, state.id, users[A].id)).toBe(200);
++      const rows = db.prepare('SELECT type, table_id FROM chip_transactions WHERE type = ?').all(TX_TYPE.AUCTION_BID_HOLD);
++      expect(rows).toHaveLength(3);
++      expect(rows.every(r => r.table_id === state.id)).toBe(true);
++      checkInvariants();
++    });
++
++    it('is idempotent per bid sequence', () => {
++      const args = { guildId, discordUserId: A, auctionId: 'x', bidSeq: 1, delta: 100 };
++      expect(holdBid(db, args).ok).toBe(true);
++      expect(holdBid(db, args)).toMatchObject({ ok: false, duplicate: true });
++      expect(balanceOf(A)).toBe(900);
++    });
++
++    it('refuses a late hold once the auction is settled or cancelled', () => {
++      const { state } = startAuction('late');
++      bid(state, A, 200);
++      cancelAuction(db, { auctionId: state.id, guildId });
++
++      const late = holdBid(db, { guildId, discordUserId: A, auctionId: state.id, bidSeq: 99, delta: 50 });
++      expect(late).toMatchObject({ ok: false, error: 'Auction already settled.' });
++      expect(balanceOf(A)).toBe(1000);
++      checkInvariants();
++    });
++
++    it('refuses holds beyond the balance, invalid amounts and unknown accounts', () => {
++      expect(holdBid(db, { guildId, discordUserId: A, auctionId: 'x', bidSeq: 1, delta: 1500 }))
++        .toMatchObject({ ok: false, error: 'Not enough balance.' });
++      expect(holdBid(db, { guildId, discordUserId: A, auctionId: 'x', bidSeq: 2, delta: 0 }).ok).toBe(false);
++      expect(holdBid(db, { guildId, discordUserId: 'ghost', auctionId: 'x', bidSeq: 3, delta: 10 }).ok).toBe(false);
++      expect(balanceOf(A)).toBe(1000);
++    });
++  });
++
++  describe('settlement', () => {
++    it('human winner pays the held bid and receives every item; the loser is refunded in full', () => {
++      const { state, rng } = startAuction('win');
++      bid(state, A, 600);
++      bid(state, B, 400);
++      clearBots(state);
++      const result = finish(state, rng);
++
++      const settled = settleAuction(db, { auctionId: state.id, guildId, result, now: 5000 });
++      expect(settled).toMatchObject({ ok: true, paid: { seatId: A, amount: 600 } });
++      expect(settled.refunded).toEqual([{ seatId: B, amount: 400, balanceAfter: 1000 }]);
++
++      expect(balanceOf(A)).toBe(400); // paid 600
++      expect(balanceOf(B)).toBe(1000); // refunded
++      const stash = getStash(db, users[A].id);
++      expect(stash.reduce((s, row) => s + row.quantity, 0)).toBe(state.board.items.length);
++      expect(getStash(db, users[B].id)).toEqual([]);
++      expect(getAuctionSettlement(db, state.id)).toMatchObject({ outcome: 'winner', guild_id: guildId, settled_at: 5000 });
++      checkInvariants();
++    });
++
++    it('a bot winner discards the items and refunds every human', () => {
++      const { state, rng } = startAuction('botwin');
++      bid(state, A, 150);
++      bid(state, B, 100);
++      const bot = state.seats.find(s => s.kind === 'bot');
++      state.seats.filter(s => s.kind === 'bot').forEach(s => { s.bid = 0; });
++      bot.bid = 10 ** 6;
++      const result = finish(state, rng);
++
++      const settled = settleAuction(db, { auctionId: state.id, guildId, result });
++      expect(settled.ok).toBe(true);
++      expect(settled.paid).toBeNull();
++      expect(balanceOf(A)).toBe(1000);
++      expect(balanceOf(B)).toBe(1000);
++      expect(getStash(db, users[A].id)).toEqual([]);
++      checkInvariants();
++    });
++
++    it('no valid bid: nothing moves but the auction is marked settled', () => {
++      const { state, rng } = startAuction('nobody');
++      clearBots(state);
++      const result = finish(state, rng);
++
++      expect(settleAuction(db, { auctionId: state.id, guildId, result })).toMatchObject({ ok: true, refunded: [] });
++      expect(getAuctionSettlement(db, state.id).outcome).toBe('no_winner');
++      expect(balanceOf(A)).toBe(1000);
++    });
++
++    it('settling twice never pays, refunds or awards twice', () => {
++      const { state, rng } = startAuction('twice');
++      bid(state, A, 600);
++      bid(state, B, 400);
++      clearBots(state);
++      const result = finish(state, rng);
++
++      expect(settleAuction(db, { auctionId: state.id, guildId, result }).ok).toBe(true);
++      const before = { a: balanceOf(A), b: balanceOf(B), stash: getStash(db, users[A].id) };
++
++      expect(settleAuction(db, { auctionId: state.id, guildId, result })).toMatchObject({ ok: false, duplicate: true });
++      expect(balanceOf(A)).toBe(before.a);
++      expect(balanceOf(B)).toBe(before.b);
++      expect(getStash(db, users[A].id)).toEqual(before.stash);
++      checkInvariants();
++    });
++
++    it('rolls back completely when the engine result disagrees with the ledger', () => {
++      const { state, rng } = startAuction('mismatch');
++      bid(state, A, 600);
++      bid(state, B, 400);
++      clearBots(state);
++      const result = structuredClone(finish(state, rng));
++      result.payment.amount += 1;
++
++      expect(() => settleAuction(db, { auctionId: state.id, guildId, result })).toThrow('HOLD_MISMATCH');
++      expect(getAuctionSettlement(db, state.id)).toBeNull();
++      expect(balanceOf(A)).toBe(400);
++      expect(balanceOf(B)).toBe(600); // hold untouched, no partial refund
++      expect(getStash(db, users[A].id)).toEqual([]);
++      checkInvariants();
++    });
++
++    it('refuses to settle while a hold is neither paid nor refunded', () => {
++      const { state, rng } = startAuction('unaccounted');
++      bid(state, A, 600);
++      bid(state, B, 400);
++      clearBots(state);
++      const result = structuredClone(finish(state, rng));
++      result.refunds = [];
++
++      expect(() => settleAuction(db, { auctionId: state.id, guildId, result })).toThrow('UNACCOUNTED_HOLD');
++      expect(getAuctionSettlement(db, state.id)).toBeNull();
++      expect(balanceOf(B)).toBe(600);
++    });
++  });
++
++  describe('cancel', () => {
++    it('refunds every hold in full, marks it cancelled, and is idempotent', () => {
++      const { state } = startAuction('cancel');
++      bid(state, A, 300);
++      bid(state, A, 500);
++      bid(state, B, 250);
++      expect(balanceOf(A)).toBe(500);
++
++      const cancelled = cancelAuction(db, { auctionId: state.id, guildId });
++      expect(cancelled.ok).toBe(true);
++      expect(cancelled.refunded.map(r => [r.seatId, r.amount]).sort()).toEqual([[A, 500], [B, 250]]);
++      expect(balanceOf(A)).toBe(1000);
++      expect(balanceOf(B)).toBe(1000);
++      expect(getAuctionSettlement(db, state.id).outcome).toBe('cancelled');
++
++      expect(cancelAuction(db, { auctionId: state.id, guildId })).toMatchObject({ ok: false, duplicate: true });
++      expect(balanceOf(A)).toBe(1000);
++      checkInvariants();
++    });
++
++    it('a settled auction cannot be cancelled afterwards', () => {
++      const { state, rng } = startAuction('settled-first');
++      bid(state, A, 600);
++      clearBots(state);
++      const result = finish(state, rng);
++      settleAuction(db, { auctionId: state.id, guildId, result });
++
++      expect(cancelAuction(db, { auctionId: state.id, guildId })).toMatchObject({ ok: false, duplicate: true });
++      expect(balanceOf(A)).toBe(400);
++    });
++  });
++});
+diff --git a/tests/stash.test.js b/tests/stash.test.js
+new file mode 100644
+index 0000000..87c4340
+--- /dev/null
++++ b/tests/stash.test.js
+@@ -0,0 +1,116 @@
++import { describe, it, expect, beforeEach } from 'vitest';
++import { openDatabase, runImmediate } from '../src/shared/database.js';
++import { getOrCreateUser, verifyUserLedgerInvariant, TX_TYPE } from '../src/shared/transactions.js';
++import { addItemsInTx, getStash, getStashItem, sellFromStash } from '../src/modules/stash/database.js';
++
++const guildId = '100000000000000001';
++const discordId = '200000000000000001';
++
++describe('stash', () => {
++  let db;
++  let user;
++
++  beforeEach(() => {
++    db = openDatabase(':memory:');
++    user = getOrCreateUser(db, guildId, discordId, 1000);
++  });
++
++  const add = items => runImmediate(db, () => addItemsInTx(db, user.id, items, 2000));
++  const balance = () => db.prepare('SELECT balance FROM users WHERE id = ?').get(user.id).balance;
++
++  it('adds items as stacks and accumulates quantity', () => {
++    add([{ itemId: 'epic_2x2_a', quantity: 2 }, { itemId: 'rare_1x1_b', quantity: 1 }]);
++    add([{ itemId: 'epic_2x2_a', quantity: 3 }]);
++
++    expect(getStash(db, user.id)).toEqual([
++      { itemId: 'epic_2x2_a', quantity: 5, reserved: 0, available: 5 },
++      { itemId: 'rare_1x1_b', quantity: 1, reserved: 0, available: 1 },
++    ]);
++  });
++
++  it('rejects invalid additions', () => {
++    for (const bad of [0, -1, 1.5, '2']) {
++      expect(() => add([{ itemId: 'x', quantity: bad }])).toThrow('INVALID_STASH_ITEM');
++    }
++    expect(() => add([{ itemId: '', quantity: 1 }])).toThrow('INVALID_STASH_ITEM');
++    expect(getStash(db, user.id)).toEqual([]);
++  });
++
++  it('sells for quantity x value, writes a stash_sell ledger row and keeps the invariant', () => {
++    add([{ itemId: 'epic_2x2_a', quantity: 5 }]);
++
++    const sale = sellFromStash(db, {
++      guildId, userId: user.id, itemId: 'epic_2x2_a', quantity: 3, unitValue: 81, interactionId: 'i-1',
++    });
++    expect(sale).toMatchObject({ ok: true, payout: 243, sold: 3, balanceAfter: 1243 });
++    expect(balance()).toBe(1243);
++    expect(getStashItem(db, user.id, 'epic_2x2_a').quantity).toBe(2);
++
++    const row = db.prepare('SELECT * FROM chip_transactions WHERE idempotency_key = ?').get('stash_sell:i-1');
++    expect(row).toMatchObject({ type: TX_TYPE.STASH_SELL, account_delta: 243, table_id: null });
++    expect(verifyUserLedgerInvariant(db, user.id)).toBe(true);
++  });
++
++  it('rounds the payout down when sellRate is below 100%', () => {
++    add([{ itemId: 'rare_1x1_a', quantity: 3 }]);
++    const sale = sellFromStash(db, {
++      guildId, userId: user.id, itemId: 'rare_1x1_a', quantity: 3, unitValue: 18, sellRate: 0.5, interactionId: 'i-2',
++    });
++    expect(sale.payout).toBe(27); // 3 * 18 * 0.5
++    sellFromStash(db, { guildId, userId: user.id, itemId: 'none', quantity: 1, unitValue: 1, interactionId: 'i-x' });
++    expect(verifyUserLedgerInvariant(db, user.id)).toBe(true);
++  });
++
++  it('removes a stack once it is sold out', () => {
++    add([{ itemId: 'common_1x1_a', quantity: 2 }]);
++    sellFromStash(db, { guildId, userId: user.id, itemId: 'common_1x1_a', quantity: 2, unitValue: 7, interactionId: 'i-3' });
++    expect(getStashItem(db, user.id, 'common_1x1_a')).toBeNull();
++  });
++
++  it('never sells more than is available and never touches reserved items', () => {
++    add([{ itemId: 'epic_2x2_a', quantity: 5 }]);
++    db.prepare('UPDATE stash_items SET reserved = 4 WHERE user_id = ? AND item_id = ?').run(user.id, 'epic_2x2_a');
++
++    const tooMany = sellFromStash(db, {
++      guildId, userId: user.id, itemId: 'epic_2x2_a', quantity: 2, unitValue: 90, interactionId: 'i-4',
++    });
++    expect(tooMany).toMatchObject({ ok: false, reason: 'insufficient_items' });
++
++    const fine = sellFromStash(db, {
++      guildId, userId: user.id, itemId: 'epic_2x2_a', quantity: 1, unitValue: 90, interactionId: 'i-5',
++    });
++    expect(fine.ok).toBe(true);
++    expect(getStashItem(db, user.id, 'epic_2x2_a')).toMatchObject({ quantity: 4, reserved: 4, available: 0 });
++    expect(balance()).toBe(1090);
++  });
++
++  it('is idempotent: replaying an interaction never pays or removes twice', () => {
++    add([{ itemId: 'epic_2x2_a', quantity: 5 }]);
++    const args = { guildId, userId: user.id, itemId: 'epic_2x2_a', quantity: 2, unitValue: 90, interactionId: 'same' };
++
++    expect(sellFromStash(db, args).ok).toBe(true);
++    expect(sellFromStash(db, args)).toMatchObject({ ok: false, duplicate: true });
++    expect(balance()).toBe(1180);
++    expect(getStashItem(db, user.id, 'epic_2x2_a').quantity).toBe(3);
++  });
++
++  it('rejects invalid quantities and unknown items without side effects', () => {
++    add([{ itemId: 'epic_2x2_a', quantity: 1 }]);
++    for (const quantity of [0, -2, 1.5]) {
++      expect(sellFromStash(db, {
++        guildId, userId: user.id, itemId: 'epic_2x2_a', quantity, unitValue: 90, interactionId: `bad-${quantity}`,
++      })).toMatchObject({ ok: false, reason: 'invalid_quantity' });
++    }
++    expect(sellFromStash(db, {
++      guildId, userId: user.id, itemId: 'missing', quantity: 1, unitValue: 90, interactionId: 'bad-missing',
++    })).toMatchObject({ ok: false, reason: 'insufficient_items' });
++    expect(balance()).toBe(1000);
++    expect(getStashItem(db, user.id, 'epic_2x2_a').quantity).toBe(1);
++  });
++
++  it('the schema refuses reserved > quantity', () => {
++    expect(() => db.prepare(
++      'INSERT INTO stash_items (user_id, item_id, quantity, reserved, updated_at) VALUES (?, ?, 1, 2, 1)'
++    ).run(user.id, 'bad')).toThrow();
++  });
++});
+-- 
+2.43.0
+

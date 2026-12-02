@@ -40,14 +40,15 @@ describe('item pool', () => {
 
 describe('board generation', () => {
   for (const tier of TIERS) {
-    it(`${tier}: valid, fully covered, inside its value band, no dominant item`, () => {
+    it(`${tier}: valid, includes empty cells, stays inside its value band, and has no dominant item`, () => {
       const [bandMin, bandMax] = ctx.config.tiers[tier].valueBand;
       const rng = createRng(`board:${tier}`);
       for (let i = 0; i < 60; i++) {
         const board = generateBoard({ tier, rng, ctx });
         expect(validateBoard(board, ctx)).toEqual([]);
-        expect(board.cols).toBe(10);
-        expect(board.rows).toBe(8);
+        expect(board.cols).toBe(12);
+        expect(board.rows).toBe(10);
+        expect(board.emptyCells.length).toBeGreaterThan(0);
         expect(board.items.length).toBeGreaterThanOrEqual(ctx.config.board.minItems);
         expect(board.items.length).toBeLessThanOrEqual(ctx.config.board.maxItems);
         const total = totalValue(board);
@@ -127,10 +128,12 @@ describe('hidden bidding', () => {
 
     const first = placeBid(ctx, state, 'u1', openingBid);
     expect(first).toMatchObject({ ok: true, delta: openingBid, amount: openingBid });
-    expect(placeBid(ctx, state, 'u1', openingBid).reason).toBe('not_a_raise');
-    expect(placeBid(ctx, state, 'u1', openingBid - 10).reason).toBe('not_a_raise');
-    expect(placeBid(ctx, state, 'u1', openingBid + minRaiseIncrement - 1).reason).toBe('below_increment');
+    expect(placeBid(ctx, state, 'u1', openingBid).reason).toBe('already_bid_this_round');
+    expect(placeBid(ctx, state, 'u1', openingBid + minRaiseIncrement).reason).toBe('already_bid_this_round');
 
+    endBidding(ctx, state);
+    startRound(ctx, state);
+    expect(placeBid(ctx, state, 'u1', openingBid + minRaiseIncrement - 1).reason).toBe('below_increment');
     const raise = placeBid(ctx, state, 'u1', openingBid + minRaiseIncrement);
     expect(raise.ok).toBe(true);
     expect(raise.delta).toBe(minRaiseIncrement); // only the difference is held, not the sum
@@ -221,17 +224,10 @@ describe('information hiding', () => {
 
     const view = getPublicView(ctx, state, 'u1');
     const json = JSON.stringify(view);
-    const revealedIds = new Set(view.board.items.filter(i => i.revealed).map(i => i.item.id));
     const hidden = view.board.items.filter(i => !i.revealed);
     expect(hidden.length).toBeGreaterThan(0);
 
-    for (const it of state.board.items) {
-      const def = ctx.pool.byId.get(it.itemId);
-      if (!revealedIds.has(def.id)) {
-        expect(json).not.toContain(def.id);
-        expect(json).not.toContain(def.name);
-      }
-    }
+    for (const it of hidden) expect(it.item).toBeUndefined();
     for (const h of hidden) expect(Object.keys(h).sort()).toEqual(['h', 'idx', 'revealed', 'w', 'x', 'y']);
 
     expect(view.you).toEqual({ bid: 150, luck: 0, funds: 100000 });

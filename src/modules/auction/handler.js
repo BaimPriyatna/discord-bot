@@ -94,7 +94,7 @@ function statusText(view, balance) {
     `Current bid: ${you.bid > 0 ? `\`${num(you.bid)}\`` : 'none yet'}`,
     `Free chips: \`${num(balance)}\``,
     `Luck (private): \`${signed(you.luck)}\``,
-    `Next minimum bid: \`${num(nextMinimumBid(view))}\``,
+    you.hasBidThisRound ? 'This round: **bid submitted**' : `Next minimum bid: \`${num(nextMinimumBid(view))}\``,
     `Round ${view.round}/${view.totalRounds} · ${when}`,
   ].join('\n');
 }
@@ -151,6 +151,10 @@ export async function handleComponent(interaction, client, db) {
     if (action === 'bid') {
       if (view.stage !== 'bidding') {
         await say(interaction, 'Bidding is not open right now. Wait for the next reveal.');
+        return true;
+      }
+      if (view.auction.you.hasBidThisRound) {
+        await say(interaction, 'You have already submitted one bid this round. Wait for the next reveal.');
         return true;
       }
       await interaction.showModal(bidModal(view));

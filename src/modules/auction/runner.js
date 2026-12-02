@@ -169,7 +169,7 @@ export function createAuctionRunner({
   }
 
   function doReveal(state, t) {
-    startRound(ctx, state);
+    startRound(ctx, state, rng);
     const window = biddingMs();
     state.clock = {
       stage: 'bidding',
@@ -285,7 +285,7 @@ export function createAuctionRunner({
     if (user.balance < tierCfg.openingBid) {
       return fail('insufficient_funds', `You need at least ${tierCfg.openingBid} chips to join this tier.`);
     }
-    if (findOpenAuctionForUser(db, discordUserId)) {
+    if (findOpenAuctionForUser(db, guildId, discordUserId)) {
       return fail('already_in_auction', 'You are already in another auction.');
     }
     return { ok: true };
@@ -394,6 +394,7 @@ export function createAuctionRunner({
     switch (reason) {
       case 'below_opening': return `The opening bid is ${tierCfg.openingBid} chips.`;
       case 'not_a_raise': return 'Your new bid must be higher than your current bid.';
+      case 'already_bid_this_round': return 'You can submit only one bid each round.';
       case 'below_increment': return `A raise must be at least ${tierCfg.minRaiseIncrement} chips.`;
       case 'insufficient_funds': return 'You do not have enough chips for that bid.';
       case 'invalid_amount': return 'Enter a whole number of chips.';

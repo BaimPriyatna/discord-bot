@@ -1,0 +1,2410 @@
+From 9d64edc64264dc9146666c8935b128032913e744 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 30 Nov 2026 03:32:31 +0000
+Subject: [PATCH 3/4] Add auction runner, Discord handlers and /stash (phase 3)
+
+Runner (src/modules/auction/runner.js, persistence.js):
+- state machine lobby -> reveal_wait -> bidding -> ... -> settled, driven by
+  absolute millisecond deadlines stored in the new `auctions` table (state
+  JSON + state_version, one open auction per channel, auction_players for the
+  lobby with the Luck snapshot read from global_players)
+- clock, timers, rng and notifier are injectable; timers are only wake-up
+  hints, advance() re-derives what is due from the database
+- per-auction queue; bids validate in the engine and hold chips in the same
+  transaction that saves the state, funds come from the ledger
+- bots place bids at persisted random moments inside the bidding window
+- settlement runs in the same transaction as the final state save; any
+  failure triggers a refund-and-cancel fail-safe
+- recover(): checks every active auction against the ledger holds, resumes
+  consistent ones (overdue phases close, the next one gets a fresh window)
+  and refunds-and-cancels inconsistent ones
+
+Economy: holdBidInTx / settleAuctionInTx / cancelAuctionInTx so they compose
+inside one transaction (the existing wrappers keep their behavior).
+Engine: placeBotBid, and the public result now lists the Final Unveil swaps.
+
+Discord layer:
+- text board (10x8 grid, one symbol per item, legend shows ??? for hidden)
+- embeds/buttons for lobby, running, settled and cancelled auctions
+- notifier edits one message per auction, serialized, and posts a
+  replacement (and stores its id) when the message was deleted
+- /auction [tier], Join / Start now / Place Bid (modal) / My Status
+- /stash: paginated list, select an item, quantity modal ("all" supported),
+  sells at value x sellRate
+- registered in bot.js; recovery runs from onReady
+
+shared/numbers.js: strict whole-number parser ("1.000" ok, "1.5" rejected).
+Tests: auction-runner (19), auction-discord (17), stash-handler (9), numbers.
+---
+ src/bot.js                              |   4 +-
+ src/modules/auction/core/config.js      |   2 +
+ src/modules/auction/core/engine.js      |  20 +-
+ src/modules/auction/discord-notifier.js |  48 +++
+ src/modules/auction/economy.js          |  61 +--
+ src/modules/auction/handler.js          | 186 ++++++++++
+ src/modules/auction/messages.js         | 143 ++++++++
+ src/modules/auction/persistence.js      |  78 ++++
+ src/modules/auction/runner.js           | 468 ++++++++++++++++++++++++
+ src/modules/auction/text-board.js       |  32 ++
+ src/modules/stash/handler.js            | 167 +++++++++
+ src/shared/database.js                  |  30 ++
+ src/shared/numbers.js                   |  13 +
+ tests/auction-discord.test.js           | 343 +++++++++++++++++
+ tests/auction-engine.test.js            |   2 +
+ tests/auction-runner.test.js            | 408 +++++++++++++++++++++
+ tests/numbers.test.js                   |  17 +
+ tests/stash-handler.test.js             | 133 +++++++
+ 18 files changed, 2125 insertions(+), 30 deletions(-)
+ create mode 100644 src/modules/auction/discord-notifier.js
+ create mode 100644 src/modules/auction/handler.js
+ create mode 100644 src/modules/auction/messages.js
+ create mode 100644 src/modules/auction/persistence.js
+ create mode 100644 src/modules/auction/runner.js
+ create mode 100644 src/modules/auction/text-board.js
+ create mode 100644 src/modules/stash/handler.js
+ create mode 100644 src/shared/numbers.js
+ create mode 100644 tests/auction-discord.test.js
+ create mode 100644 tests/auction-runner.test.js
+ create mode 100644 tests/numbers.test.js
+ create mode 100644 tests/stash-handler.test.js
+
+diff --git a/src/bot.js b/src/bot.js
+index 7736ada..38460fb 100644
+--- a/src/bot.js
++++ b/src/bot.js
+@@ -10,8 +10,10 @@ import * as pokerHandler from './modules/poker/handler.js';
+ import * as buckshotHandler from './modules/buckshot/handler.js';
+ import * as roastHandler from './modules/roast/handler.js';
+ import * as curseHandler from './modules/curse/handler.js';
++import * as auctionHandler from './modules/auction/handler.js';
++import * as stashHandler from './modules/stash/handler.js';
+ 
+-const GAME_HANDLERS = [pokerHandler, buckshotHandler, roastHandler, curseHandler];
++const GAME_HANDLERS = [pokerHandler, buckshotHandler, roastHandler, curseHandler, auctionHandler, stashHandler];
+ 
+ // ── Build combined command list ──────────────────────────────────────────────
+ const ALL_COMMANDS = GAME_HANDLERS.flatMap(h => h.commands);
+diff --git a/src/modules/auction/core/config.js b/src/modules/auction/core/config.js
+index 3833bdc..d3d0a06 100644
+--- a/src/modules/auction/core/config.js
++++ b/src/modules/auction/core/config.js
+@@ -60,6 +60,8 @@ export const AUCTION_CONFIG = {
+   luck: { chancePerPoint: 0.04, maxSwaps: 2, valueSlope: 0.5 },
+ 
+   bots: { luckRange: [-3, 3], bankrollMultiple: [0.8, 1.6], noiseDecay: 0.6 },
++
++  stash: { sellRate: 1.0, pageSize: 20 },
+ };
+ 
+ function isPlainObject(v) {
+diff --git a/src/modules/auction/core/engine.js b/src/modules/auction/core/engine.js
+index b78bb0f..1f06ec6 100644
+--- a/src/modules/auction/core/engine.js
++++ b/src/modules/auction/core/engine.js
+@@ -89,17 +89,26 @@ export function placeBid(ctx, state, seatId, amount) {
+   return { ok: true, seq: seat.bidSeq, delta, amount };
+ }
+ 
++/** Compute (once) and place one bot's bid for the current round. Returns null if it does not raise. */
++export function placeBotBid(ctx, state, seatId, rng, snapshot = buildPublicSnapshot(state, ctx.pool)) {
++  const seat = state.seats.find(s => s.id === seatId && s.kind === 'bot');
++  if (!seat) return null;
++
++  const amount = decideBotBid(ctx, seat, snapshot, rng);
++  if (amount <= seat.bid) return null;
++
++  const res = placeBid(ctx, state, seat.id, amount);
++  return res.ok ? { seatId: seat.id, ...res } : null;
++}
++
+ /** Compute (once) and place every bot's bid for the current round, in random order. */
+ export function runBotBids(ctx, state, rng) {
+   const snapshot = buildPublicSnapshot(state, ctx.pool);
+   const placed = [];
+ 
+   for (const seat of rng.shuffle(state.seats.filter(s => s.kind === 'bot'))) {
+-    const amount = decideBotBid(ctx, seat, snapshot, rng);
+-    if (amount > seat.bid) {
+-      const res = placeBid(ctx, state, seat.id, amount);
+-      if (res.ok) placed.push({ seatId: seat.id, ...res });
+-    }
++    const res = placeBotBid(ctx, state, seat.id, rng, snapshot);
++    if (res) placed.push(res);
+   }
+   return placed;
+ }
+@@ -224,6 +233,7 @@ export function getPublicView(ctx, state, viewerId) {
+     view.result = {
+       outcome: r.outcome, reason: r.reason, round: r.round, winner: r.winner,
+       totalValue: r.totalValue, bids: r.bids,
++      swaps: r.swaps.map(sw => ({ idx: sw.idx, from: pool.byId.get(sw.from).name, to: pool.byId.get(sw.to).name })),
+       items: r.items.map(it => {
+         const def = pool.byId.get(it.itemId);
+         return { idx: it.idx, id: def.id, name: def.name, rarity: def.rarity, value: def.value };
+diff --git a/src/modules/auction/discord-notifier.js b/src/modules/auction/discord-notifier.js
+new file mode 100644
+index 0000000..ba6c7e6
+--- /dev/null
++++ b/src/modules/auction/discord-notifier.js
+@@ -0,0 +1,48 @@
++import { setMessageId } from './persistence.js';
++import { buildPayload } from './messages.js';
++
++const UNKNOWN_MESSAGE = 10008;
++
++/**
++ * Keeps one public message per auction up to date by EDITING it (never spamming new ones).
++ * Edits for one auction are serialized. If the message was deleted, a replacement is posted and
++ * its id stored. The very first lobby message is created by the /auction reply itself, so a
++ * `lobby` event without a message id is ignored.
++ */
++export function createDiscordNotifier({ client, db, getRunner }) {
++  const chains = new Map();
++
++  async function render(id, event) {
++    const view = getRunner().getView(id, null);
++    if (!view) return;
++    if (!view.messageId && event === 'lobby') return;
++
++    const channel = await client.channels.fetch(view.channelId).catch(() => null);
++    if (!channel || !channel.messages) return;
++
++    const payload = buildPayload(view);
++
++    if (view.messageId) {
++      try {
++        await channel.messages.edit(view.messageId, payload);
++        return;
++      } catch (err) {
++        if (err?.code !== UNKNOWN_MESSAGE) throw err;
++      }
++    }
++
++    const sent = await channel.send(payload);
++    setMessageId(db, id, sent.id);
++  }
++
++  return {
++    update(id, event) {
++      const previous = chains.get(id) ?? Promise.resolve();
++      const next = previous
++        .then(() => render(id, event))
++        .catch(err => console.error(`[auction] could not update message for ${id}:`, err));
++      chains.set(id, next);
++      return next;
++    },
++  };
++}
+diff --git a/src/modules/auction/economy.js b/src/modules/auction/economy.js
+index f8d0998..b85f8b7 100644
+--- a/src/modules/auction/economy.js
++++ b/src/modules/auction/economy.js
+@@ -21,29 +21,34 @@ function findUser(db, guildId, discordUserId) {
+     .get(guildId, discordUserId) ?? null;
+ }
+ 
+-/** Hold the difference of a new or raised bid. Idempotent per (auction, user, bidSeq). */
+-export function holdBid(db, { guildId, discordUserId, auctionId, bidSeq, delta, now = nowUnix() }) {
++/**
++ * Hold the difference of a new or raised bid inside the current transaction.
++ * Idempotent per (auction, user, bidSeq); refused once the auction is settled.
++ */
++export function holdBidInTx(db, { guildId, discordUserId, auctionId, bidSeq, delta, now = nowUnix() }) {
+   if (!Number.isInteger(delta) || delta <= 0) return { ok: false, error: 'Invalid bid amount.' };
+ 
+-  return runImmediate(db, () => {
+-    // A stale bid arriving after settlement would hold chips that nothing ever refunds.
+-    if (getAuctionSettlement(db, auctionId)) return { ok: false, error: 'Auction already settled.' };
+-
+-    const user = findUser(db, guildId, discordUserId);
+-    if (!user) return { ok: false, error: 'Account not found.' };
+-
+-    return applyAccountDeltaInTx(db, {
+-      guildId,
+-      userId: user.id,
+-      type: TX_TYPE.AUCTION_BID_HOLD,
+-      delta: -delta,
+-      tableId: auctionId,
+-      idempotencyKey: holdKey(auctionId, discordUserId, bidSeq),
+-      now,
+-    });
++  // A stale bid arriving after settlement would hold chips that nothing ever refunds.
++  if (getAuctionSettlement(db, auctionId)) return { ok: false, error: 'Auction already settled.' };
++
++  const user = findUser(db, guildId, discordUserId);
++  if (!user) return { ok: false, error: 'Account not found.' };
++
++  return applyAccountDeltaInTx(db, {
++    guildId,
++    userId: user.id,
++    type: TX_TYPE.AUCTION_BID_HOLD,
++    delta: -delta,
++    tableId: auctionId,
++    idempotencyKey: holdKey(auctionId, discordUserId, bidSeq),
++    now,
+   });
+ }
+ 
++export function holdBid(db, args) {
++  return runImmediate(db, () => holdBidInTx(db, args));
++}
++
+ /** Total chips currently held for a user in an auction (sum of hold rows). */
+ export function getAuctionHeld(db, auctionId, userId) {
+   return db.prepare(`
+@@ -86,8 +91,8 @@ function refundInTx(db, { guildId, auctionId, userId, discordUserId, amount, now
+  *  - HOLD_MISMATCH: engine payment/refund differs from what the ledger actually holds
+  *  - UNACCOUNTED_HOLD: someone has holds the engine result neither paid nor refunded
+  */
+-export function settleAuction(db, { auctionId, guildId, result, now = nowUnix() }) {
+-  return runImmediate(db, () => {
++export function settleAuctionInTx(db, { auctionId, guildId, result, now = nowUnix() }) {
++  {
+     if (getAuctionSettlement(db, auctionId)) {
+       return { ok: false, duplicate: true, error: 'Auction already settled.' };
+     }
+@@ -127,15 +132,19 @@ export function settleAuction(db, { auctionId, guildId, result, now = nowUnix()
+       .run(auctionId, guildId, result.outcome, now);
+ 
+     return { ok: true, paid, refunded, awarded: result.award };
+-  });
++  }
++}
++
++export function settleAuction(db, args) {
++  return runImmediate(db, () => settleAuctionInTx(db, args));
+ }
+ 
+ /**
+  * Abort an auction that cannot be resumed (lost state, cancelled lobby, unrecoverable restart):
+  * refund every hold in full and mark it settled as `cancelled`. Idempotent.
+  */
+-export function cancelAuction(db, { auctionId, guildId, now = nowUnix() }) {
+-  return runImmediate(db, () => {
++export function cancelAuctionInTx(db, { auctionId, guildId, now = nowUnix() }) {
++  {
+     if (getAuctionSettlement(db, auctionId)) {
+       return { ok: false, duplicate: true, error: 'Auction already settled.' };
+     }
+@@ -152,5 +161,9 @@ export function cancelAuction(db, { auctionId, guildId, now = nowUnix() }) {
+       .run(auctionId, guildId, 'cancelled', now);
+ 
+     return { ok: true, refunded };
+-  });
++  }
++}
++
++export function cancelAuction(db, args) {
++  return runImmediate(db, () => cancelAuctionInTx(db, args));
+ }
+diff --git a/src/modules/auction/handler.js b/src/modules/auction/handler.js
+new file mode 100644
+index 0000000..ad1ccc9
+--- /dev/null
++++ b/src/modules/auction/handler.js
+@@ -0,0 +1,186 @@
++import {
++  SlashCommandBuilder, ModalBuilder, TextInputBuilder, TextInputStyle, ActionRowBuilder,
++} from 'discord.js';
++import { AUCTION_CONFIG } from './core/config.js';
++import { createAuctionContext } from './core/pool.js';
++import { createAuctionRunner } from './runner.js';
++import { createDiscordNotifier } from './discord-notifier.js';
++import { buildPayload } from './messages.js';
++import { setMessageId } from './persistence.js';
++import { parseWholeNumber } from '../../shared/numbers.js';
++
++const num = n => Number(n).toLocaleString('en-US');
++const signed = n => (n > 0 ? `+${n}` : String(n));
++
++export const commands = [
++  new SlashCommandBuilder()
++    .setName('auction')
++    .setDescription('Open a Magic Auction room: hidden bids, one winner takes the whole board')
++    .addStringOption(o => {
++      o.setName('tier').setDescription('Room tier (default: bronze)');
++      for (const [name, t] of Object.entries(AUCTION_CONFIG.tiers)) {
++        o.addChoices({
++          name: `${name[0].toUpperCase()}${name.slice(1)} (board ${num(t.valueBand[0])}–${num(t.valueBand[1])})`,
++          value: name,
++        });
++      }
++      return o;
++    }),
++].map(c => c.toJSON());
++
++// The runner is shared by the command, the component handlers and recovery.
++let runner = null;
++
++/** Test hook: inject a runner (with a fake clock/notifier). */
++export function __setRunner(instance) {
++  runner = instance;
++}
++
++function ensureRunner(client, db) {
++  if (!runner) {
++    const ctx = createAuctionContext();
++    const notifier = createDiscordNotifier({ client, db, getRunner: () => runner });
++    runner = createAuctionRunner({ db, ctx, notifier });
++  }
++  return runner;
++}
++
++const playerOf = interaction => ({
++  discordUserId: interaction.user.id,
++  name: interaction.member?.displayName ?? interaction.user.username,
++});
++
++const say = (interaction, content) => interaction.reply({ content, ephemeral: true });
++
++export async function handleCommand(interaction, db) {
++  if (interaction.commandName !== 'auction') return;
++
++  if (interaction.channel?.isThread?.()) {
++    await say(interaction, 'Run `/auction` in a regular text channel, not inside a thread.');
++    return;
++  }
++
++  const r = ensureRunner(interaction.client, db);
++  const res = r.createLobby({
++    guildId: interaction.guildId,
++    channelId: interaction.channelId,
++    creator: playerOf(interaction),
++    tier: interaction.options.getString('tier') ?? 'bronze',
++  });
++  if (!res.ok) {
++    await say(interaction, res.error);
++    return;
++  }
++
++  const message = await interaction.reply({ ...buildPayload(r.getView(res.auctionId, null)), fetchReply: true });
++  setMessageId(db, res.auctionId, message.id);
++}
++
++function nextMinimumBid(view) {
++  const { you } = view.auction;
++  return you.bid === 0 ? view.tierConfig.openingBid : you.bid + view.tierConfig.minRaiseIncrement;
++}
++
++function statusText(view, balance) {
++  const { you } = view.auction;
++  const when = view.stage === 'bidding'
++    ? `bidding closes <t:${Math.floor(view.deadlineMs / 1000)}:R>`
++    : `next reveal <t:${Math.floor(view.deadlineMs / 1000)}:R>`;
++  return [
++    '**Your status**',
++    `Current bid: ${you.bid > 0 ? `\`${num(you.bid)}\`` : 'none yet'}`,
++    `Free chips: \`${num(balance)}\``,
++    `Luck (private): \`${signed(you.luck)}\``,
++    `Next minimum bid: \`${num(nextMinimumBid(view))}\``,
++    `Round ${view.round}/${view.totalRounds} · ${when}`,
++  ].join('\n');
++}
++
++function bidModal(view) {
++  return new ModalBuilder()
++    .setCustomId(`auction:bidmodal:${view.id}`)
++    .setTitle('Place your bid')
++    .addComponents(
++      new ActionRowBuilder().addComponents(
++        new TextInputBuilder()
++          .setCustomId('amount')
++          .setLabel(`Bid in chips (minimum ${num(nextMinimumBid(view))})`)
++          .setStyle(TextInputStyle.Short)
++          .setPlaceholder(String(nextMinimumBid(view)))
++          .setRequired(true)
++          .setMaxLength(12)
++      )
++    );
++}
++
++export async function handleComponent(interaction, client, db) {
++  const customId = interaction.customId ?? '';
++  if (!customId.startsWith('auction:')) return false;
++
++  const [, action, auctionId] = customId.split(':');
++  const r = ensureRunner(client, db);
++  const userId = interaction.user.id;
++
++  if (action === 'join') {
++    const res = await r.join(auctionId, playerOf(interaction));
++    await say(interaction, res.ok
++      ? `You joined the auction. Your Luck for this auction: \`${signed(res.luck)}\` (only you can see this).`
++      : res.error);
++    return true;
++  }
++
++  if (action === 'start') {
++    const res = await r.startNow(auctionId, userId);
++    await say(interaction, res.ok ? 'Starting the auction now.' : res.error);
++    return true;
++  }
++
++  if (action === 'bid' || action === 'mine') {
++    const view = r.getView(auctionId, userId);
++    if (!view || view.kind !== 'auction' || view.status !== 'active') {
++      await say(interaction, 'This auction is not running.');
++      return true;
++    }
++    if (!view.auction.you) {
++      await say(interaction, 'You are not part of this auction.');
++      return true;
++    }
++    if (action === 'bid') {
++      if (view.stage !== 'bidding') {
++        await say(interaction, 'Bidding is not open right now. Wait for the next reveal.');
++        return true;
++      }
++      await interaction.showModal(bidModal(view));
++      return true;
++    }
++
++    const balance = db
++      .prepare('SELECT balance FROM users WHERE guild_id = ? AND discord_user_id = ?')
++      .get(view.guildId, userId)?.balance ?? 0;
++    await say(interaction, statusText(view, balance));
++    return true;
++  }
++
++  if (action === 'bidmodal') {
++    const amount = parseWholeNumber(interaction.fields.getTextInputValue('amount'));
++    if (!Number.isInteger(amount) || amount <= 0) {
++      await say(interaction, 'Enter a whole number of chips.');
++      return true;
++    }
++    const res = await r.bid(auctionId, userId, amount);
++    await say(interaction, res.ok
++      ? `Bid placed: \`${num(res.amount)}\` chips (\`${num(res.delta)}\` newly held). Free chips: \`${num(res.balanceAfter)}\`. Bids stay hidden until the auction ends.`
++      : res.error);
++    return true;
++  }
++
++  return false;
++}
++
++export async function onReady(client, db) {
++  const r = ensureRunner(client, db);
++  const { resumed, cancelled } = await r.recover();
++  if (resumed.length > 0 || cancelled.length > 0) {
++    console.log(`[auction] Recovery: resumed ${resumed.length}, cancelled and refunded ${cancelled.length}.`);
++  }
++}
+diff --git a/src/modules/auction/messages.js b/src/modules/auction/messages.js
+new file mode 100644
+index 0000000..d0e9082
+--- /dev/null
++++ b/src/modules/auction/messages.js
+@@ -0,0 +1,143 @@
++import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } from 'discord.js';
++import { BOT_ROSTER } from './core/bots.js';
++import { renderBoardGrid, renderLegend } from './text-board.js';
++
++const COLORS = { lobby: 0x5865f2, active: 0xf1c40f, settled: 0x2ecc71, cancelled: 0x95a5a6 };
++
++const cap = s => s[0].toUpperCase() + s.slice(1);
++const num = n => Number(n).toLocaleString('en-US');
++const unix = ms => Math.floor(ms / 1000);
++const rel = ms => `<t:${unix(ms)}:R>`;
++const seatLabel = seat => (seat.kind === 'human' ? `<@${seat.id}>` : `${seat.name} [BOT]`);
++const quoteOf = name => BOT_ROSTER.find(b => b.name === name)?.quotes;
++
++function buttons(...defs) {
++  return new ActionRowBuilder().addComponents(
++    defs.map(d => new ButtonBuilder()
++      .setCustomId(d.id)
++      .setLabel(d.label)
++      .setStyle(d.style ?? ButtonStyle.Secondary)
++      .setDisabled(Boolean(d.disabled)))
++  );
++}
++
++function boardBlock(board) {
++  return `\`\`\`\n${renderBoardGrid(board)}\n\`\`\`\n\`\`\`\n${renderLegend(board)}\n\`\`\``;
++}
++
++export function buildLobbyPayload(view) {
++  const { tierConfig: t } = view;
++  const embed = new EmbedBuilder()
++    .setColor(COLORS.lobby)
++    .setTitle(`Auction · ${cap(view.tier)} Room`)
++    .setDescription(
++      'Hidden bids, five rounds, one winner takes the whole board.\n' +
++      `Join window closes ${rel(view.deadlineMs)}.`
++    )
++    .addFields(
++      { name: `Players (${view.players.length}/${view.seats})`, value: view.players.map(p => `<@${p.discord_user_id}>`).join('\n') },
++      { name: 'Stakes', value: `Opening bid \`${num(t.openingBid)}\` · min raise \`${num(t.minRaiseIncrement)}\``, inline: true },
++      { name: 'Board value', value: `\`${num(t.valueBand[0])} – ${num(t.valueBand[1])}\``, inline: true },
++    )
++    .setFooter({ text: 'Empty seats are filled by bots. Your Luck is private.' });
++
++  return {
++    embeds: [embed],
++    components: [buttons(
++      { id: `auction:join:${view.id}`, label: 'Join', style: ButtonStyle.Success },
++      { id: `auction:start:${view.id}`, label: 'Start now' },
++    )],
++  };
++}
++
++export function buildActivePayload(view) {
++  const { auction: a, tierConfig: t } = view;
++  const bidding = view.stage === 'bidding';
++  const hidden = a.board.items.filter(i => !i.revealed).length;
++
++  const header = bidding
++    ? `**Round ${view.round}/${view.totalRounds}** · bidding closes ${rel(view.deadlineMs)}`
++    : `**Round ${view.round + 1}/${view.totalRounds}** · reveal ${rel(view.deadlineMs)}`;
++
++  const embed = new EmbedBuilder()
++    .setColor(COLORS.active)
++    .setTitle(`Auction · ${cap(view.tier)} Room`)
++    .setDescription(`${header}\n${boardBlock(a.board)}`)
++    .addFields(
++      { name: 'Revealed value', value: `\`${num(a.revealedValue)}\``, inline: true },
++      { name: 'Still hidden', value: `\`${hidden}\` items`, inline: true },
++      { name: 'Stakes', value: `Open \`${num(t.openingBid)}\` · raise \`+${num(t.minRaiseIncrement)}\``, inline: true },
++      { name: 'Seats', value: a.seats.map(seatLabel).join('\n') },
++    )
++    .setFooter({ text: 'Bids stay hidden until the auction ends. Items still hidden at the end are unveiled after bidding.' });
++
++  return {
++    embeds: [embed],
++    components: [buttons(
++      { id: `auction:bid:${view.id}`, label: 'Place Bid', style: ButtonStyle.Primary, disabled: !bidding },
++      { id: `auction:mine:${view.id}`, label: 'My Status' },
++    )],
++  };
++}
++
++export function buildSettledPayload(view) {
++  const { auction: a } = view;
++  const r = a.result;
++  const winnerSeat = r.winner ? a.seats.find(s => s.id === r.winner.seatId) : null;
++
++  let outcome;
++  if (!r.winner) outcome = 'No valid bids. Nothing was sold.';
++  else if (r.winner.kind === 'human') {
++    outcome = `${seatLabel(winnerSeat)} won for \`${num(r.winner.price)}\` chips. All ${r.items.length} items were added to their \`/stash\`.`;
++  } else {
++    const quote = quoteOf(r.winner.name)?.win;
++    outcome = `${seatLabel(winnerSeat)} won for \`${num(r.winner.price)}\` chips. The items vanished with the bot.${quote ? `\n> *${quote}*` : ''}`;
++  }
++
++  const ended = r.reason === 'early_win'
++    ? `Ended early in round ${r.round} (early win).`
++    : 'Went the full five rounds.';
++
++  const bids = [...r.bids]
++    .filter(b => b.amount > 0)
++    .sort((x, y) => y.amount - x.amount || x.seq - y.seq)
++    .map((b, i) => {
++      const seat = a.seats.find(s => s.id === b.seatId);
++      return `${i + 1}. ${seatLabel(seat)} — \`${num(b.amount)}\`${r.winner?.seatId === b.seatId ? ' ✓' : ''}`;
++    });
++
++  const fields = [
++    { name: 'Board value', value: `\`${num(r.totalValue)}\``, inline: true },
++    { name: 'Result', value: r.winner ? `\`${num(r.totalValue - r.winner.price)}\` vs price` : '—', inline: true },
++    { name: 'Bids', value: bids.length ? bids.join('\n') : 'None' },
++  ];
++  if (r.swaps.length > 0) {
++    fields.push({
++      name: 'Final Unveil',
++      value: r.swaps.map(sw => `${sw.from} → **${sw.to}**`).join('\n'),
++    });
++  }
++
++  const embed = new EmbedBuilder()
++    .setColor(COLORS.settled)
++    .setTitle(`Auction settled · ${cap(view.tier)} Room`)
++    .setDescription(`${outcome}\n${ended}\n${boardBlock(a.board)}`)
++    .addFields(fields);
++
++  return { embeds: [embed], components: [] };
++}
++
++export function buildCancelledPayload(view) {
++  const embed = new EmbedBuilder()
++    .setColor(COLORS.cancelled)
++    .setTitle(`Auction cancelled · ${cap(view.tier)} Room`)
++    .setDescription('This auction was cancelled. Every bid held for it has been refunded.');
++  return { embeds: [embed], components: [] };
++}
++
++export function buildPayload(view) {
++  if (view.status === 'cancelled') return buildCancelledPayload(view);
++  if (view.kind === 'lobby') return buildLobbyPayload(view);
++  if (view.status === 'settled') return buildSettledPayload(view);
++  return buildActivePayload(view);
++}
+diff --git a/src/modules/auction/persistence.js b/src/modules/auction/persistence.js
+new file mode 100644
+index 0000000..64958ec
+--- /dev/null
++++ b/src/modules/auction/persistence.js
+@@ -0,0 +1,78 @@
++/**
++ * Auction rows and lobby players. Times in this module are unix MILLISECONDS (`*_ms`), except
++ * created_at/updated_at which are unix seconds like the rest of the schema.
++ *
++ * status: lobby | active | settled | cancelled
++ * stage:  lobby | reveal_wait | bidding | done   (mirrors state.clock.stage for queries)
++ */
++
++export const OPEN_STATUSES = ['lobby', 'active'];
++
++export function getAuctionRow(db, id) {
++  return db.prepare('SELECT * FROM auctions WHERE id = ?').get(id) ?? null;
++}
++
++export function listOpenAuctions(db) {
++  return db.prepare("SELECT * FROM auctions WHERE status IN ('lobby', 'active') ORDER BY created_at").all();
++}
++
++export function getPlayers(db, auctionId) {
++  return db
++    .prepare('SELECT * FROM auction_players WHERE auction_id = ? ORDER BY joined_at, rowid')
++    .all(auctionId);
++}
++
++/** The open (lobby/active) auction a user is currently part of, if any. */
++export function findOpenAuctionForUser(db, discordUserId) {
++  return db.prepare(`
++    SELECT a.*
++    FROM auctions a
++    JOIN auction_players p ON p.auction_id = a.id
++    WHERE p.discord_user_id = ? AND a.status IN ('lobby', 'active')
++    LIMIT 1
++  `).get(discordUserId) ?? null;
++}
++
++export function insertLobby(db, { id, guildId, channelId, creatorDiscordId, tier, deadlineMs, now }) {
++  db.prepare(`
++    INSERT INTO auctions
++      (id, guild_id, channel_id, creator_discord_id, tier, status, stage, round, deadline_at_ms,
++       state_version, created_at, updated_at)
++    VALUES (?, ?, ?, ?, ?, 'lobby', 'lobby', 0, ?, 0, ?, ?)
++  `).run(id, guildId, channelId, creatorDiscordId, tier, deadlineMs, now, now);
++}
++
++export function insertPlayer(db, { auctionId, discordUserId, displayName, luck, now }) {
++  db.prepare(`
++    INSERT INTO auction_players (auction_id, discord_user_id, display_name, luck, joined_at)
++    VALUES (?, ?, ?, ?, ?)
++  `).run(auctionId, discordUserId, displayName, luck, now);
++}
++
++/**
++ * Optimistic update: throws STATE_CONFLICT if the row changed since `row` was read.
++ * patch keys: status, stage, round, deadline_at_ms, message_id, state (object or null).
++ */
++export function saveAuction(db, row, patch, nowSec) {
++  const sets = ['state_version = state_version + 1', 'updated_at = ?'];
++  const params = [nowSec];
++
++  for (const key of ['status', 'stage', 'round', 'deadline_at_ms', 'message_id']) {
++    if (key in patch) {
++      sets.push(`${key} = ?`);
++      params.push(patch[key]);
++    }
++  }
++  if ('state' in patch) {
++    sets.push('state_json = ?');
++    params.push(patch.state === null ? null : JSON.stringify(patch.state));
++  }
++
++  params.push(row.id, row.state_version);
++  const res = db.prepare(`UPDATE auctions SET ${sets.join(', ')} WHERE id = ? AND state_version = ?`).run(...params);
++  if (res.changes !== 1) throw new Error('STATE_CONFLICT');
++}
++
++export function setMessageId(db, auctionId, messageId) {
++  db.prepare('UPDATE auctions SET message_id = ? WHERE id = ?').run(messageId, auctionId);
++}
+diff --git a/src/modules/auction/runner.js b/src/modules/auction/runner.js
+new file mode 100644
+index 0000000..767d9b1
+--- /dev/null
++++ b/src/modules/auction/runner.js
+@@ -0,0 +1,468 @@
++import { randomUUID } from 'node:crypto';
++import { runImmediate } from '../../shared/database.js';
++import { ensureUserAccountInTx } from '../../shared/transactions.js';
++import { getGlobalPlayerData } from '../curse/database.js';
++import { createRng } from './core/rng.js';
++import {
++  createAuction, startRound, placeBid, placeBotBid, endBidding, resolveAuction, getPublicView,
++} from './core/engine.js';
++import { holdBidInTx, settleAuctionInTx, cancelAuctionInTx, getAuctionHeld } from './economy.js';
++import {
++  getAuctionRow, listOpenAuctions, getPlayers, findOpenAuctionForUser,
++  insertLobby, insertPlayer, saveAuction,
++} from './persistence.js';
++
++const MAX_TIMER_MS = 2 ** 31 - 1;
++const MAX_STEPS_PER_ADVANCE = 100;
++
++const fail = (reason, error) => ({ ok: false, reason, error });
++
++/** Thrown inside a transaction to roll it back and hand `result` to the caller. */
++class Abort extends Error {
++  constructor(result) {
++    super('abort');
++    this.result = result;
++  }
++}
++
++/**
++ * Drives auctions through their lifecycle. Everything that matters is persisted (state JSON and
++ * absolute millisecond deadlines), so a restart resumes exactly where it stopped: timers are only
++ * wake-up hints, `advance()` always re-derives what is due from the stored deadlines.
++ *
++ * - `now`, `setTimer`, `clearTimer` and `rng` are injectable so tests can drive time manually.
++ * - `notifier.update(auctionId, event)` is called after each committed change
++ *   (events: lobby | active | settled | cancelled | recovered). It must never throw into the runner.
++ * - Operations on one auction are serialized through a per-auction queue.
++ */
++export function createAuctionRunner({
++  db,
++  ctx,
++  notifier = { update() {} },
++  now = () => Date.now(),
++  rng = createRng(),
++  setTimer = setTimeout,
++  clearTimer = clearTimeout,
++}) {
++  const { config } = ctx;
++  const queues = new Map();
++  const timers = new Map();
++
++  const revealMs = () => config.rounds.revealCountdownSeconds * 1000;
++  const biddingMs = () => config.rounds.biddingCountdownSeconds * 1000;
++  const nowSec = (ms = now()) => Math.floor(ms / 1000);
++
++  // ── plumbing ──────────────────────────────────────────────────────────────
++
++  function enqueue(id, fn) {
++    const previous = queues.get(id) ?? Promise.resolve();
++    const next = previous.then(() => fn());
++    queues.set(id, next.catch(() => {}));
++    return next;
++  }
++
++  function notify(id, event) {
++    try {
++      const out = notifier.update(id, event);
++      if (out && typeof out.catch === 'function') out.catch(err => console.error('[auction] notifier error:', err));
++    } catch (err) {
++      console.error('[auction] notifier error:', err);
++    }
++  }
++
++  function userRow(guildId, discordUserId) {
++    return db
++      .prepare('SELECT id, balance FROM users WHERE guild_id = ? AND discord_user_id = ?')
++      .get(guildId, discordUserId) ?? null;
++  }
++
++  /**
++   * Read the row, run `mutate` and persist its patch in ONE transaction, then fire events.
++   * `mutate({ row, state })` returns { result, patch?, events? }; throw Abort to roll back.
++   */
++  function commit(id, mutate) {
++    let events = [];
++    let patched = false;
++    let result;
++
++    try {
++      result = runImmediate(db, () => {
++        const row = getAuctionRow(db, id);
++        if (!row) return fail('not_found', 'Auction not found.');
++        const state = row.state_json ? JSON.parse(row.state_json) : null;
++
++        const out = mutate({ row, state });
++        if (out.patch) {
++          saveAuction(db, row, out.patch, nowSec());
++          patched = true;
++        }
++        events = out.events ?? [];
++        return out.result;
++      });
++    } catch (err) {
++      if (err instanceof Abort) return err.result;
++      throw err;
++    }
++
++    if (patched) schedule(id);
++    for (const event of events) notify(id, event);
++    return result;
++  }
++
++  // ── timers (hints only; deadlines live in the database) ───────────────────
++
++  function nextWake(row, state) {
++    if (row.status === 'lobby') return row.deadline_at_ms;
++    if (row.status !== 'active' || !state?.clock) return null;
++
++    const { stage, deadlineMs, botBids } = state.clock;
++    if (stage === 'bidding') {
++      const pending = botBids.filter(b => !b.done).map(b => b.atMs);
++      return Math.min(deadlineMs, ...pending);
++    }
++    return stage === 'reveal_wait' ? deadlineMs : null;
++  }
++
++  function schedule(id) {
++    const existing = timers.get(id);
++    if (existing !== undefined) {
++      clearTimer(existing);
++      timers.delete(id);
++    }
++
++    const row = getAuctionRow(db, id);
++    if (!row) return;
++    const state = row.state_json ? JSON.parse(row.state_json) : null;
++    const wake = nextWake(row, state);
++    if (wake === null || wake === undefined) return;
++
++    const delay = Math.min(Math.max(0, wake - now()), MAX_TIMER_MS);
++    timers.set(id, setTimer(() => {
++      timers.delete(id);
++      advance(id).catch(err => console.error('[auction] advance error:', err));
++    }, delay));
++  }
++
++  function clearAllTimers() {
++    for (const timer of timers.values()) clearTimer(timer);
++    timers.clear();
++  }
++
++  // ── lifecycle steps ───────────────────────────────────────────────────────
++
++  function startFromLobby(row, t) {
++    const humans = getPlayers(db, row.id).map(p => ({
++      id: p.discord_user_id,
++      name: p.display_name,
++      luck: p.luck,
++      funds: userRow(row.guild_id, p.discord_user_id)?.balance ?? 0,
++    }));
++
++    const state = createAuction({ id: row.id, tier: row.tier, humans, ctx, rng });
++    state.clock = { stage: 'reveal_wait', deadlineMs: t + revealMs(), botBids: [] };
++
++    return {
++      patch: { status: 'active', stage: 'reveal_wait', round: 0, deadline_at_ms: state.clock.deadlineMs, state },
++      events: ['active'],
++      result: true,
++    };
++  }
++
++  function doReveal(state, t) {
++    startRound(ctx, state);
++    const window = biddingMs();
++    state.clock = {
++      stage: 'bidding',
++      deadlineMs: t + window,
++      botBids: state.seats
++        .filter(s => s.kind === 'bot')
++        .map(s => ({ seatId: s.id, atMs: t + Math.floor(rng.range(0.1, 0.85) * window), done: false })),
++    };
++    return {
++      patch: { stage: 'bidding', round: state.round, deadline_at_ms: state.clock.deadlineMs, state },
++      events: ['active'],
++      result: true,
++    };
++  }
++
++  function settle(row, state) {
++    const result = resolveAuction(ctx, state, rng);
++    const settled = settleAuctionInTx(db, {
++      auctionId: row.id, guildId: row.guild_id, result, now: nowSec(),
++    });
++    if (!settled.ok) throw new Error(`SETTLEMENT_FAILED: ${settled.error}`);
++
++    state.clock = { stage: 'done', deadlineMs: null, botBids: [] };
++    return {
++      patch: { status: 'settled', stage: 'done', deadline_at_ms: null, state },
++      events: ['settled'],
++      result: true,
++    };
++  }
++
++  function doEndBidding(row, state, t) {
++    for (const bot of state.clock.botBids) {
++      if (!bot.done) {
++        bot.done = true;
++        placeBotBid(ctx, state, bot.seatId, rng);
++      }
++    }
++
++    const end = endBidding(ctx, state);
++    if (end.done) return settle(row, state);
++
++    state.clock = { stage: 'reveal_wait', deadlineMs: t + revealMs(), botBids: [] };
++    return {
++      patch: { stage: 'reveal_wait', deadline_at_ms: state.clock.deadlineMs, state },
++      events: ['active'],
++      result: true,
++    };
++  }
++
++  /** Apply the single next due step, if any. Returns true when something changed. */
++  function stepOnce(id) {
++    const t = now();
++    return commit(id, ({ row, state }) => {
++      if (row.status === 'lobby') {
++        return t >= row.deadline_at_ms ? startFromLobby(row, t) : { result: false };
++      }
++      if (row.status !== 'active') return { result: false };
++
++      const { stage, deadlineMs, botBids } = state.clock;
++      if (stage === 'reveal_wait') {
++        return t >= deadlineMs ? doReveal(state, t) : { result: false };
++      }
++      if (stage === 'bidding') {
++        const due = botBids.find(b => !b.done && b.atMs <= t);
++        if (due) {
++          due.done = true;
++          placeBotBid(ctx, state, due.seatId, rng);
++          return { patch: { state }, result: true };
++        }
++        return t >= deadlineMs ? doEndBidding(row, state, t) : { result: false };
++      }
++      return { result: false };
++    });
++  }
++
++  /** Safe exit when something is inconsistent: refund every hold and close the auction. */
++  function failSafeCancel(id, reason) {
++    const done = commit(id, ({ row }) => {
++      if (row.status !== 'lobby' && row.status !== 'active') return { result: false };
++      const cancelled = cancelAuctionInTx(db, { auctionId: row.id, guildId: row.guild_id, now: nowSec() });
++      if (!cancelled.ok && !cancelled.duplicate) throw new Error(cancelled.error ?? 'CANCEL_FAILED');
++      return {
++        patch: { status: 'cancelled', stage: 'done', deadline_at_ms: null },
++        events: ['cancelled'],
++        result: true,
++      };
++    });
++    if (done) console.error(`[auction] ${id} cancelled and refunded (${reason}).`);
++    return done;
++  }
++
++  function advance(id) {
++    return enqueue(id, () => {
++      for (let i = 0; i < MAX_STEPS_PER_ADVANCE; i++) {
++        let progressed;
++        try {
++          progressed = stepOnce(id);
++        } catch (err) {
++          console.error(`[auction] step failed for ${id}:`, err);
++          failSafeCancel(id, err.message);
++          return;
++        }
++        if (!progressed) break;
++      }
++      schedule(id);
++    });
++  }
++
++  // ── public operations ─────────────────────────────────────────────────────
++
++  function checkCanJoin(guildId, discordUserId, tierCfg) {
++    const user = ensureUserAccountInTx(db, guildId, discordUserId, nowSec());
++    if (user.balance < tierCfg.openingBid) {
++      return fail('insufficient_funds', `You need at least ${tierCfg.openingBid} chips to join this tier.`);
++    }
++    if (findOpenAuctionForUser(db, discordUserId)) {
++      return fail('already_in_auction', 'You are already in another auction.');
++    }
++    return { ok: true };
++  }
++
++  function addPlayer(auctionId, guildId, player, t) {
++    const global = getGlobalPlayerData(db, player.discordUserId);
++    insertPlayer(db, {
++      auctionId, discordUserId: player.discordUserId, displayName: player.name, luck: global.luck, now: nowSec(t),
++    });
++  }
++
++  function createLobby({ guildId, channelId, creator, tier = 'bronze' }) {
++    const tierCfg = config.tiers[tier];
++    if (!tierCfg) return fail('invalid_tier', 'Unknown tier.');
++
++    const id = randomUUID();
++    const t = now();
++    let out;
++    try {
++      out = runImmediate(db, () => {
++        const allowed = checkCanJoin(guildId, creator.discordUserId, tierCfg);
++        if (!allowed.ok) return allowed;
++
++        insertLobby(db, {
++          id, guildId, channelId, creatorDiscordId: creator.discordUserId, tier,
++          deadlineMs: t + config.table.joinWindowSeconds * 1000, now: nowSec(t),
++        });
++        addPlayer(id, guildId, creator, t);
++        return { ok: true, auctionId: id };
++      });
++    } catch (err) {
++      if (/UNIQUE/i.test(err.message)) return fail('channel_busy', 'There is already an auction in this channel.');
++      throw err;
++    }
++
++    if (out.ok) {
++      schedule(id);
++      notify(id, 'lobby');
++    }
++    return out;
++  }
++
++  function join(id, player) {
++    return enqueue(id, () => commit(id, ({ row }) => {
++      if (row.status !== 'lobby') return { result: fail('not_in_lobby', 'This auction is no longer open for joining.') };
++      const t = now();
++      if (t >= row.deadline_at_ms) return { result: fail('lobby_closed', 'The join window has closed.') };
++
++      const players = getPlayers(db, id);
++      if (players.some(p => p.discord_user_id === player.discordUserId)) {
++        return { result: fail('already_joined', 'You already joined this auction.') };
++      }
++      if (players.length >= config.table.seats) return { result: fail('table_full', 'The table is full.') };
++
++      const allowed = checkCanJoin(row.guild_id, player.discordUserId, config.tiers[row.tier]);
++      if (!allowed.ok) return { result: allowed };
++
++      addPlayer(id, row.guild_id, player, t);
++      const luck = getPlayers(db, id).find(p => p.discord_user_id === player.discordUserId).luck;
++      return { result: { ok: true, luck }, events: ['lobby'] };
++    }));
++  }
++
++  function startNow(id, discordUserId) {
++    return enqueue(id, () => commit(id, ({ row }) => {
++      if (row.status !== 'lobby') return { result: fail('not_in_lobby', 'This auction has already started.') };
++      if (row.creator_discord_id !== discordUserId) {
++        return { result: fail('not_creator', 'Only the auction creator can start it early.') };
++      }
++      return { ...startFromLobby(row, now()), result: { ok: true } };
++    }));
++  }
++
++  function bid(id, discordUserId, amount) {
++    return enqueue(id, () => commit(id, ({ row, state }) => {
++      if (row.status !== 'active' || state.clock.stage !== 'bidding') {
++        return { result: fail('not_bidding', 'Bidding is not open right now.') };
++      }
++      if (now() >= state.clock.deadlineMs) return { result: fail('too_late', 'Bidding has closed for this round.') };
++
++      const seat = state.seats.find(s => s.id === discordUserId && s.kind === 'human');
++      if (!seat) return { result: fail('not_participant', 'You are not part of this auction.') };
++
++      // The ledger is the source of truth for funds: what is already held plus what is free.
++      const user = userRow(row.guild_id, discordUserId);
++      seat.funds = seat.bid + (user?.balance ?? 0);
++
++      const placed = placeBid(ctx, state, seat.id, amount);
++      if (!placed.ok) return { result: { ...placed, error: bidErrorText(placed.reason, row.tier) } };
++
++      const hold = holdBidInTx(db, {
++        guildId: row.guild_id, discordUserId, auctionId: id, bidSeq: placed.seq, delta: placed.delta, now: nowSec(),
++      });
++      if (!hold.ok) throw new Abort(fail('hold_failed', hold.error ?? 'Could not hold chips for this bid.'));
++
++      return {
++        patch: { state },
++        result: { ok: true, amount: placed.amount, delta: placed.delta, balanceAfter: hold.balanceAfter },
++      };
++    }));
++  }
++
++  function bidErrorText(reason, tier) {
++    const tierCfg = config.tiers[tier];
++    switch (reason) {
++      case 'below_opening': return `The opening bid is ${tierCfg.openingBid} chips.`;
++      case 'not_a_raise': return 'Your new bid must be higher than your current bid.';
++      case 'below_increment': return `A raise must be at least ${tierCfg.minRaiseIncrement} chips.`;
++      case 'insufficient_funds': return 'You do not have enough chips for that bid.';
++      case 'invalid_amount': return 'Enter a whole number of chips.';
++      default: return 'That bid is not valid.';
++    }
++  }
++
++  /** View for the Discord layer: lobby info, or the viewer-specific public auction view. */
++  function getView(id, viewerId = null) {
++    const row = getAuctionRow(db, id);
++    if (!row) return null;
++
++    const tierCfg = config.tiers[row.tier];
++    const base = {
++      id: row.id, guildId: row.guild_id, channelId: row.channel_id, messageId: row.message_id,
++      creatorDiscordId: row.creator_discord_id, tier: row.tier, tierConfig: tierCfg,
++      status: row.status, stage: row.stage, round: row.round, deadlineMs: row.deadline_at_ms,
++    };
++
++    if (!row.state_json) {
++      return { ...base, kind: 'lobby', players: getPlayers(db, id), seats: config.table.seats };
++    }
++
++    const state = JSON.parse(row.state_json);
++    return {
++      ...base,
++      kind: 'auction',
++      totalRounds: config.rounds.total,
++      auction: getPublicView(ctx, state, viewerId),
++    };
++  }
++
++  /**
++   * After a restart: verify every active auction against the ledger, resume the consistent ones
++   * (overdue steps run immediately) and refund-and-cancel the inconsistent ones.
++   */
++  async function recover() {
++    const summary = { resumed: [], cancelled: [] };
++
++    for (const row of listOpenAuctions(db)) {
++      if (row.status === 'active') {
++        const state = JSON.parse(row.state_json);
++        const consistent = state.seats
++          .filter(s => s.kind === 'human')
++          .every(seat => {
++            const user = userRow(row.guild_id, seat.id);
++            return (user ? getAuctionHeld(db, row.id, user.id) : 0) === seat.bid;
++          });
++
++        if (!consistent) {
++          failSafeCancel(row.id, 'ledger holds do not match auction state after restart');
++          summary.cancelled.push(row.id);
++          continue;
++        }
++      }
++      summary.resumed.push(row.id);
++    }
++
++    for (const id of summary.resumed) {
++      notify(id, 'recovered');
++      await advance(id);
++      schedule(id);
++    }
++    return summary;
++  }
++
++  return {
++    createLobby, join, startNow, bid, advance, recover, getView, schedule, clearAllTimers,
++    // exposed for the Discord layer and tests
++    enqueue,
++  };
++}
+diff --git a/src/modules/auction/text-board.js b/src/modules/auction/text-board.js
+new file mode 100644
+index 0000000..750665e
+--- /dev/null
++++ b/src/modules/auction/text-board.js
+@@ -0,0 +1,32 @@
++/**
++ * Text rendering of the auction board for Discord embeds (the canvas renderer comes later).
++ * Pure functions over the public view: hidden items only ever show their footprint.
++ *
++ * Every item gets one symbol that fills all of its cells; the legend says which symbols are
++ * still hidden ("???") and what the revealed ones are.
++ */
++
++const SYMBOLS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
++
++export const itemSymbol = idx => SYMBOLS[idx] ?? '?';
++
++export function renderBoardGrid(board) {
++  const grid = Array.from({ length: board.rows }, () => new Array(board.cols).fill('.'));
++  for (const it of board.items) {
++    for (let y = it.y; y < it.y + it.h; y++) {
++      for (let x = it.x; x < it.x + it.w; x++) grid[y][x] = itemSymbol(it.idx);
++    }
++  }
++  return grid.map(row => row.join(' ')).join('\n');
++}
++
++export function renderLegend(board) {
++  return board.items
++    .map(it => {
++      const symbol = itemSymbol(it.idx);
++      return it.revealed
++        ? `${symbol}  ${it.item.name} · ${it.item.rarity} · ${it.item.value}`
++        : `${symbol}  ??? · ${it.w}×${it.h}`;
++    })
++    .join('\n');
++}
+diff --git a/src/modules/stash/handler.js b/src/modules/stash/handler.js
+new file mode 100644
+index 0000000..d4808ff
+--- /dev/null
++++ b/src/modules/stash/handler.js
+@@ -0,0 +1,167 @@
++import {
++  SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle,
++  StringSelectMenuBuilder, ModalBuilder, TextInputBuilder, TextInputStyle,
++} from 'discord.js';
++import { AUCTION_CONFIG } from '../auction/core/config.js';
++import { createAuctionContext } from '../auction/core/pool.js';
++import { getOrCreateUser } from '../../shared/transactions.js';
++import { parseWholeNumber } from '../../shared/numbers.js';
++import { getStash, getStashItem, sellFromStash } from './database.js';
++
++const num = n => Number(n).toLocaleString('en-US');
++const { sellRate, pageSize } = AUCTION_CONFIG.stash;
++
++let pool = null;
++/** Item definition by id; the placeholder pool today, the authored item table later. */
++function describeItem(itemId) {
++  pool ??= createAuctionContext().pool;
++  const def = pool.byId.get(itemId);
++  return def
++    ? { name: def.name, rarity: def.rarity, value: def.value }
++    : { name: itemId, rarity: 'unknown', value: 0 };
++}
++
++export const commands = [
++  new SlashCommandBuilder()
++    .setName('stash')
++    .setDescription('View your item stash and sell items for chips'),
++].map(c => c.toJSON());
++
++/** Pure: embed and controls for one page of a stash. */
++export function buildStashPayload(rows, page = 0, size = pageSize) {
++  const pages = Math.max(1, Math.ceil(rows.length / size));
++  const current = Math.min(Math.max(0, page), pages - 1);
++  const slice = rows.slice(current * size, (current + 1) * size);
++
++  const embed = new EmbedBuilder().setColor(0x3498db).setTitle('Your Stash');
++  if (rows.length === 0) {
++    embed.setDescription('Your stash is empty. Win an auction to fill it.');
++    return { embeds: [embed], components: [] };
++  }
++
++  const totalValue = rows.reduce((s, r) => s + describeItem(r.itemId).value * r.quantity, 0);
++  embed
++    .setDescription(slice.map(r => {
++      const d = describeItem(r.itemId);
++      const locked = r.reserved > 0 ? ` (${r.reserved} locked)` : '';
++      return `**${d.name}** ×${r.quantity}${locked} · ${d.rarity} · \`${num(d.value)}\` each`;
++    }).join('\n'))
++    .setFooter({ text: `Page ${current + 1}/${pages} · total value ${num(totalValue)} chips · sells for ${Math.round(sellRate * 100)}% of value` });
++
++  const components = [];
++  const sellable = slice.filter(r => r.available > 0 && describeItem(r.itemId).value > 0);
++  if (sellable.length > 0) {
++    components.push(new ActionRowBuilder().addComponents(
++      new StringSelectMenuBuilder()
++        .setCustomId('stash:select')
++        .setPlaceholder('Pick an item to sell')
++        .addOptions(sellable.map(r => {
++          const d = describeItem(r.itemId);
++          return {
++            label: `${d.name} (×${r.available})`.slice(0, 100),
++            value: r.itemId,
++            description: `${d.rarity} · ${num(d.value)} each`.slice(0, 100),
++          };
++        }))
++    ));
++  }
++  if (pages > 1) {
++    components.push(new ActionRowBuilder().addComponents(
++      new ButtonBuilder().setCustomId(`stash:page:${current - 1}`).setLabel('Previous')
++        .setStyle(ButtonStyle.Secondary).setDisabled(current === 0),
++      new ButtonBuilder().setCustomId(`stash:page:${current + 1}`).setLabel('Next')
++        .setStyle(ButtonStyle.Secondary).setDisabled(current >= pages - 1),
++    ));
++  }
++  return { embeds: [embed], components };
++}
++
++const accountOf = (db, interaction) => getOrCreateUser(db, interaction.guildId, interaction.user.id);
++
++export async function handleCommand(interaction, db) {
++  if (interaction.commandName !== 'stash') return;
++  const user = accountOf(db, interaction);
++  await interaction.reply({ ...buildStashPayload(getStash(db, user.id)), ephemeral: true });
++}
++
++function parseQuantity(raw, available) {
++  const text = String(raw).trim().toLowerCase();
++  if (text === 'all' || text === 'max') return available;
++  return parseWholeNumber(text);
++}
++
++export async function handleComponent(interaction, client, db) {
++  const customId = interaction.customId ?? '';
++  if (!customId.startsWith('stash:')) return false;
++
++  const user = accountOf(db, interaction);
++  const [, action, arg] = customId.split(':');
++
++  if (action === 'page') {
++    await interaction.update(buildStashPayload(getStash(db, user.id), Number(arg)));
++    return true;
++  }
++
++  if (action === 'select') {
++    const itemId = interaction.values[0];
++    const row = getStashItem(db, user.id, itemId);
++    const d = describeItem(itemId);
++    if (!row || row.available < 1) {
++      await interaction.reply({ content: 'You no longer have that item available.', ephemeral: true });
++      return true;
++    }
++    await interaction.showModal(
++      new ModalBuilder()
++        .setCustomId(`stash:sell:${itemId}`)
++        .setTitle(`Sell ${d.name}`.slice(0, 45))
++        .addComponents(new ActionRowBuilder().addComponents(
++          new TextInputBuilder()
++            .setCustomId('quantity')
++            .setLabel(`Quantity (1-${row.available}, or "all")`.slice(0, 45))
++            .setStyle(TextInputStyle.Short)
++            .setValue('1')
++            .setRequired(true)
++            .setMaxLength(10)
++        ))
++    );
++    return true;
++  }
++
++  if (action === 'sell') {
++    const itemId = arg;
++    const d = describeItem(itemId);
++    const row = getStashItem(db, user.id, itemId);
++    const quantity = parseQuantity(interaction.fields.getTextInputValue('quantity'), row?.available ?? 0);
++
++    if (d.value <= 0) {
++      await interaction.reply({ content: 'That item cannot be sold.', ephemeral: true });
++      return true;
++    }
++    if (!Number.isInteger(quantity) || quantity < 1) {
++      await interaction.reply({ content: 'Enter a whole number of items, or "all".', ephemeral: true });
++      return true;
++    }
++
++    const sale = sellFromStash(db, {
++      guildId: interaction.guildId,
++      userId: user.id,
++      itemId,
++      quantity,
++      unitValue: d.value,
++      sellRate,
++      interactionId: interaction.id,
++    });
++
++    await interaction.reply({
++      content: sale.ok
++        ? `Sold ${quantity}× **${d.name}** for \`${num(sale.payout)}\` chips. Balance: \`${num(sale.balanceAfter)}\`.`
++        : sale.error,
++      ephemeral: true,
++    });
++    return true;
++  }
++
++  return false;
++}
++
++export async function onReady() {}
+diff --git a/src/shared/database.js b/src/shared/database.js
+index 2e0fb2d..7158eab 100644
+--- a/src/shared/database.js
++++ b/src/shared/database.js
+@@ -58,6 +58,36 @@ CREATE TABLE IF NOT EXISTS auction_settlements (
+   settled_at INTEGER NOT NULL
+ );
+ 
++CREATE TABLE IF NOT EXISTS auctions (
++  id TEXT PRIMARY KEY,
++  guild_id TEXT NOT NULL REFERENCES guilds(guild_id),
++  channel_id TEXT NOT NULL,
++  message_id TEXT,
++  creator_discord_id TEXT NOT NULL,
++  tier TEXT NOT NULL,
++  status TEXT NOT NULL,
++  stage TEXT NOT NULL,
++  round INTEGER NOT NULL DEFAULT 0,
++  deadline_at_ms INTEGER,
++  state_json TEXT,
++  state_version INTEGER NOT NULL DEFAULT 0,
++  created_at INTEGER NOT NULL,
++  updated_at INTEGER NOT NULL
++);
++
++CREATE UNIQUE INDEX IF NOT EXISTS idx_one_open_auction_per_channel
++ON auctions(channel_id)
++WHERE status IN ('lobby', 'active');
++
++CREATE TABLE IF NOT EXISTS auction_players (
++  auction_id TEXT NOT NULL REFERENCES auctions(id),
++  discord_user_id TEXT NOT NULL,
++  display_name TEXT NOT NULL,
++  luck INTEGER NOT NULL,
++  joined_at INTEGER NOT NULL,
++  PRIMARY KEY (auction_id, discord_user_id)
++);
++
+ CREATE TABLE IF NOT EXISTS tables (
+   id TEXT PRIMARY KEY,
+   guild_id TEXT NOT NULL REFERENCES guilds(guild_id),
+diff --git a/src/shared/numbers.js b/src/shared/numbers.js
+new file mode 100644
+index 0000000..dc1f790
+--- /dev/null
++++ b/src/shared/numbers.js
+@@ -0,0 +1,13 @@
++/**
++ * Parse a whole number typed by a user. Accepts plain digits and well-formed thousands
++ * separators ("1000", "1.000", "1,000", "1_000", "1 000"); anything else is NaN. In particular
++ * "1.5" is rejected instead of being read as 15.
++ * @param {string} raw
++ * @returns {number} a non-negative integer, or NaN
++ */
++export function parseWholeNumber(raw) {
++  const text = String(raw).trim();
++  if (/^\d+$/.test(text)) return Number(text);
++  if (/^\d{1,3}([.,_ ]\d{3})+$/.test(text)) return Number(text.replace(/[.,_ ]/g, ''));
++  return NaN;
++}
+diff --git a/tests/auction-discord.test.js b/tests/auction-discord.test.js
+new file mode 100644
+index 0000000..ef77c3f
+--- /dev/null
++++ b/tests/auction-discord.test.js
+@@ -0,0 +1,343 @@
++import { describe, it, expect, beforeEach, vi } from 'vitest';
++import { openDatabase } from '../src/shared/database.js';
++import { getOrCreateUser } from '../src/shared/transactions.js';
++import { applyCurse } from '../src/modules/curse/database.js';
++import { getAuctionRow } from '../src/modules/auction/persistence.js';
++import { createAuctionRunner } from '../src/modules/auction/runner.js';
++import { createAuctionContext } from '../src/modules/auction/core/pool.js';
++import { createRng } from '../src/modules/auction/core/rng.js';
++import { renderBoardGrid, renderLegend, itemSymbol } from '../src/modules/auction/text-board.js';
++import { buildPayload } from '../src/modules/auction/messages.js';
++import { createDiscordNotifier } from '../src/modules/auction/discord-notifier.js';
++import * as auctionHandler from '../src/modules/auction/handler.js';
++
++const ctx = createAuctionContext();
++const GUILD = '100000000000000001';
++const CHANNEL = '300000000000000001';
++const A = '200000000000000001';
++const B = '200000000000000002';
++const START = 1_000_000_000_000;
++const SEC = 1000;
++
++function setup(seed = 'discord') {
++  const db = openDatabase(':memory:');
++  const clock = { t: START };
++  const events = [];
++  const runner = createAuctionRunner({
++    db, ctx, notifier: { update: (id, e) => events.push([id, e]) },
++    now: () => clock.t, rng: createRng(seed), setTimer: () => ({}), clearTimer: () => {},
++  });
++  getOrCreateUser(db, GUILD, A, 1);
++  getOrCreateUser(db, GUILD, B, 1);
++  return { db, clock, events, runner };
++}
++
++const player = (id, name = `P${id.slice(-1)}`) => ({ discordUserId: id, name });
++
++async function startAuction(env) {
++  const lobby = env.runner.createLobby({ guildId: GUILD, channelId: CHANNEL, creator: player(A), tier: 'bronze' });
++  await env.runner.join(lobby.auctionId, player(B));
++  env.clock.t += 25 * SEC;
++  await env.runner.advance(lobby.auctionId);
++  return lobby.auctionId;
++}
++
++async function runUntil(env, id, predicate, step = 3 * SEC) {
++  for (let i = 0; i < 400; i++) {
++    const view = env.runner.getView(id, A);
++    if (predicate(view)) return view;
++    env.clock.t += step;
++    await env.runner.advance(id);
++  }
++  throw new Error('runUntil gave up');
++}
++
++const json = payload => JSON.stringify(payload.embeds.map(e => e.toJSON()));
++const buttonsOf = payload => payload.components.flatMap(row => row.toJSON().components);
++
++describe('text board', () => {
++  it('draws a full 10x8 grid with one symbol per item and no empty cells', async () => {
++    const env = setup();
++    const id = await startAuction(env);
++    const { board } = env.runner.getView(id, A).auction;
++
++    const lines = renderBoardGrid(board).split('\n');
++    expect(lines).toHaveLength(8);
++    for (const line of lines) expect(line).toHaveLength(19); // 10 cells + 9 spaces
++    const cells = lines.flatMap(l => l.split(' '));
++    expect(cells).not.toContain('.');
++    expect(new Set(cells)).toEqual(new Set(board.items.map(i => itemSymbol(i.idx))));
++
++    for (const it of board.items) {
++      const area = cells.filter(c => c === itemSymbol(it.idx)).length;
++      expect(area).toBe(it.w * it.h);
++    }
++  });
++
++  it('legend names only revealed items and shows only the footprint of hidden ones', async () => {
++    const env = setup();
++    const id = await startAuction(env);
++    await runUntil(env, id, v => v.stage === 'bidding');
++    const { board } = env.runner.getView(id, A).auction;
++    const legend = renderLegend(board).split('\n');
++
++    expect(legend).toHaveLength(board.items.length);
++    board.items.forEach((it, i) => {
++      if (it.revealed) expect(legend[i]).toContain(it.item.name);
++      else expect(legend[i]).toMatch(/^\S {2}\?\?\? · \dx\d$|^\S {2}\?\?\? · \d×\d$/);
++    });
++    expect(board.items.some(i => !i.revealed)).toBe(true);
++  });
++});
++
++describe('messages', () => {
++  it('lobby: players, stakes and Join / Start buttons', async () => {
++    const env = setup();
++    const lobby = env.runner.createLobby({ guildId: GUILD, channelId: CHANNEL, creator: player(A), tier: 'bronze' });
++    const payload = buildPayload(env.runner.getView(lobby.auctionId));
++
++    expect(json(payload)).toContain(`<@${A}>`);
++    expect(json(payload)).toContain('Opening bid');
++    expect(buttonsOf(payload).map(b => b.custom_id)).toEqual([
++      `auction:join:${lobby.auctionId}`, `auction:start:${lobby.auctionId}`,
++    ]);
++  });
++
++  it('active: bid button only enabled during bidding, bots tagged, hidden items never named', async () => {
++    const env = setup();
++    const id = await startAuction(env);
++
++    const waiting = buildPayload(env.runner.getView(id));
++    expect(buttonsOf(waiting).find(b => b.custom_id.startsWith('auction:bid')).disabled).toBe(true);
++
++    await runUntil(env, id, v => v.stage === 'bidding');
++    const view = env.runner.getView(id);
++    const bidding = buildPayload(view);
++    expect(buttonsOf(bidding).find(b => b.custom_id.startsWith('auction:bid')).disabled).toBe(false);
++
++    const text = json(bidding);
++    expect(text).toContain('[BOT]');
++    expect(text).toContain(`<@${A}>`);
++    for (const it of view.auction.board.items.filter(i => !i.revealed)) {
++      const hiddenName = ctx.pool.byId.get(JSON.parse(env.db.prepare('SELECT state_json FROM auctions WHERE id = ?').get(id).state_json).board.items[it.idx].itemId).name;
++      const revealedNames = view.auction.board.items.filter(i => i.revealed).map(i => i.item.name);
++      if (!revealedNames.includes(hiddenName)) expect(text).not.toContain(hiddenName);
++    }
++    expect(text).not.toContain('"bid"');
++  });
++
++  it('settled: winner, price, sorted bids and the unveil; cancelled: no buttons', async () => {
++    const env = setup('settle-msg');
++    env.db.prepare('UPDATE users SET balance = 100000 WHERE discord_user_id = ?').run(A);
++    const id = await startAuction(env);
++    await runUntil(env, id, v => v.stage === 'bidding');
++    await env.runner.bid(id, A, 5000);
++    const view = await runUntil(env, id, v => v.status === 'settled');
++
++    const payload = buildPayload(view);
++    const text = json(payload);
++    expect(text).toContain('Auction settled');
++    expect(text).toContain(`<@${A}> won for \`5,000\` chips`);
++    expect(text).toContain('early win');
++    expect(text).toContain('✓');
++    expect(payload.components).toEqual([]);
++    expect(view.auction.board.items.every(i => i.revealed)).toBe(true);
++
++    const cancelled = buildPayload({ ...view, status: 'cancelled' });
++    expect(json(cancelled)).toContain('refunded');
++    expect(cancelled.components).toEqual([]);
++  });
++});
++
++describe('discord notifier', () => {
++  function notifierEnv() {
++    const env = setup('notifier');
++    const channel = { messages: { edit: vi.fn(async () => ({})) }, send: vi.fn(async () => ({ id: 'new-msg' })) };
++    const client = { channels: { fetch: vi.fn(async () => channel) } };
++    const notifier = createDiscordNotifier({ client, db: env.db, getRunner: () => env.runner });
++    const lobby = env.runner.createLobby({ guildId: GUILD, channelId: CHANNEL, creator: player(A), tier: 'bronze' });
++    return { ...env, channel, client, notifier, id: lobby.auctionId };
++  }
++
++  it('ignores the initial lobby event (the command reply creates that message)', async () => {
++    const n = notifierEnv();
++    await n.notifier.update(n.id, 'lobby');
++    expect(n.channel.send).not.toHaveBeenCalled();
++    expect(n.channel.messages.edit).not.toHaveBeenCalled();
++  });
++
++  it('edits the existing message instead of posting a new one', async () => {
++    const n = notifierEnv();
++    n.db.prepare('UPDATE auctions SET message_id = ? WHERE id = ?').run('msg-1', n.id);
++    await n.notifier.update(n.id, 'lobby');
++
++    expect(n.channel.messages.edit).toHaveBeenCalledTimes(1);
++    expect(n.channel.messages.edit.mock.calls[0][0]).toBe('msg-1');
++    expect(n.channel.send).not.toHaveBeenCalled();
++  });
++
++  it('posts a replacement and stores its id when the message was deleted', async () => {
++    const n = notifierEnv();
++    n.db.prepare('UPDATE auctions SET message_id = ? WHERE id = ?').run('gone', n.id);
++    n.channel.messages.edit.mockRejectedValueOnce(Object.assign(new Error('Unknown Message'), { code: 10008 }));
++    await n.notifier.update(n.id, 'active');
++
++    expect(n.channel.send).toHaveBeenCalledTimes(1);
++    expect(getAuctionRow(n.db, n.id).message_id).toBe('new-msg');
++  });
++
++  it('creates a message after a recovery when none was ever stored', async () => {
++    const n = notifierEnv();
++    await n.notifier.update(n.id, 'recovered');
++    expect(n.channel.send).toHaveBeenCalledTimes(1);
++    expect(getAuctionRow(n.db, n.id).message_id).toBe('new-msg');
++  });
++
++  it('serializes updates for one auction and survives Discord errors', async () => {
++    const n = notifierEnv();
++    n.db.prepare('UPDATE auctions SET message_id = ? WHERE id = ?').run('msg-1', n.id);
++    const order = [];
++    n.channel.messages.edit.mockImplementation(async (_id, payload) => {
++      order.push(`start-${order.length}`);
++      await new Promise(r => setTimeout(r, 5));
++      order.push(`end-${order.length}`);
++      return payload;
++    });
++    await Promise.all([n.notifier.update(n.id, 'lobby'), n.notifier.update(n.id, 'lobby')]);
++    expect(order).toEqual(['start-0', 'end-1', 'start-2', 'end-3']);
++
++    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
++    n.channel.messages.edit.mockRejectedValueOnce(new Error('rate limited'));
++    await expect(n.notifier.update(n.id, 'lobby')).resolves.toBeUndefined();
++    expect(errors).toHaveBeenCalled();
++    errors.mockRestore();
++  });
++});
++
++describe('auction handler', () => {
++  let env;
++
++  const interaction = (overrides = {}) => ({
++    user: { id: A, username: 'alice' },
++    member: { displayName: 'Alice' },
++    guildId: GUILD,
++    channelId: CHANNEL,
++    client: {},
++    channel: { isThread: () => false },
++    reply: vi.fn(async () => ({ id: 'msg-1' })),
++    showModal: vi.fn(),
++    options: { getString: () => null },
++    ...overrides,
++  });
++  const modalSubmit = (id, value, user = A) => interaction({
++    customId: `auction:bidmodal:${id}`, user: { id: user, username: 'u' },
++    fields: { getTextInputValue: () => value },
++  });
++  const button = (action, id, user = A) => interaction({ customId: `auction:${action}:${id}`, user: { id: user, username: 'u' } });
++  const replyText = i => i.reply.mock.calls.at(-1)[0].content;
++
++  beforeEach(() => {
++    env = setup('handler');
++    auctionHandler.__setRunner(env.runner);
++  });
++
++  it('/auction opens a lobby, stores the reply message id and blocks a second one in the channel', async () => {
++    const first = interaction({ commandName: 'auction', options: { getString: () => 'silver' } });
++    await auctionHandler.handleCommand(first, env.db);
++
++    const row = env.db.prepare('SELECT * FROM auctions').get();
++    expect(row).toMatchObject({ tier: 'silver', status: 'lobby', message_id: 'msg-1', channel_id: CHANNEL });
++    expect(first.reply.mock.calls[0][0]).toMatchObject({ fetchReply: true });
++
++    const second = interaction({ commandName: 'auction', user: { id: B, username: 'b' } });
++    await auctionHandler.handleCommand(second, env.db);
++    expect(second.reply.mock.calls[0][0]).toMatchObject({ ephemeral: true, content: 'There is already an auction in this channel.' });
++  });
++
++  it('/auction ignores other commands and refuses threads', async () => {
++    await auctionHandler.handleCommand(interaction({ commandName: 'stash' }), env.db);
++    const threaded = interaction({ commandName: 'auction', channel: { isThread: () => true } });
++    await auctionHandler.handleCommand(threaded, env.db);
++    expect(replyText(threaded)).toContain('regular text channel');
++    expect(env.db.prepare('SELECT COUNT(*) AS n FROM auctions').get().n).toBe(0);
++  });
++
++  it('join keeps Luck private (ephemeral) and start-now is creator-only', async () => {
++    applyCurse(env.db, B);
++    const lobby = env.runner.createLobby({ guildId: GUILD, channelId: CHANNEL, creator: player(A), tier: 'bronze' });
++
++    const join = button('join', lobby.auctionId, B);
++    expect(await auctionHandler.handleComponent(join, {}, env.db)).toBe(true);
++    expect(join.reply.mock.calls[0][0]).toMatchObject({ ephemeral: true });
++    expect(replyText(join)).toContain('`-3`');
++
++    const wrong = button('start', lobby.auctionId, B);
++    await auctionHandler.handleComponent(wrong, {}, env.db);
++    expect(replyText(wrong)).toContain('Only the auction creator');
++
++    const right = button('start', lobby.auctionId, A);
++    await auctionHandler.handleComponent(right, {}, env.db);
++    expect(replyText(right)).toContain('Starting');
++    expect(getAuctionRow(env.db, lobby.auctionId).status).toBe('active');
++  });
++
++  it('bid button: refuses outside bidding, opens a modal during bidding, rejects strangers', async () => {
++    const id = await startAuction(env);
++
++    const early = button('bid', id);
++    await auctionHandler.handleComponent(early, {}, env.db);
++    expect(replyText(early)).toContain('Bidding is not open');
++    expect(early.showModal).not.toHaveBeenCalled();
++
++    await runUntil(env, id, v => v.stage === 'bidding');
++    const open = button('bid', id);
++    await auctionHandler.handleComponent(open, {}, env.db);
++    const modal = open.showModal.mock.calls[0][0].toJSON();
++    expect(modal.custom_id).toBe(`auction:bidmodal:${id}`);
++    expect(modal.components[0].components[0].placeholder).toBe('50');
++
++    const stranger = button('bid', id, '999');
++    await auctionHandler.handleComponent(stranger, {}, env.db);
++    expect(replyText(stranger)).toContain('not part of this auction');
++  });
++
++  it('bid modal parses amounts, places the bid and reports it privately', async () => {
++    const id = await startAuction(env);
++    await runUntil(env, id, v => v.stage === 'bidding');
++
++    for (const bad of ['abc', '', '-5', '1.5x', '1.5']) {
++      const i = modalSubmit(id, bad);
++      await auctionHandler.handleComponent(i, {}, env.db);
++      expect(replyText(i)).toContain('whole number');
++    }
++
++    const ok = modalSubmit(id, ' 100 ');
++    await auctionHandler.handleComponent(ok, {}, env.db);
++    expect(ok.reply.mock.calls[0][0]).toMatchObject({ ephemeral: true });
++    expect(replyText(ok)).toContain('Bid placed: `100`');
++    expect(replyText(ok)).toContain('hidden');
++
++    const low = modalSubmit(id, '110');
++    await auctionHandler.handleComponent(low, {}, env.db);
++    expect(replyText(low)).toBe('A raise must be at least 20 chips.');
++  });
++
++  it('My Status shows your own bid, free chips, private Luck and the next minimum', async () => {
++    const id = await startAuction(env);
++    await runUntil(env, id, v => v.stage === 'bidding');
++    await env.runner.bid(id, A, 100);
++
++    const i = button('mine', id);
++    await auctionHandler.handleComponent(i, {}, env.db);
++    const text = replyText(i);
++    expect(text).toContain('Current bid: `100`');
++    expect(text).toContain('Free chips: `900`');
++    expect(text).toContain('Luck (private)');
++    expect(text).toContain('Next minimum bid: `120`');
++  });
++
++  it('does not claim components that are not its own', async () => {
++    expect(await auctionHandler.handleComponent(interaction({ customId: 'poker:join:1' }), {}, env.db)).toBe(false);
++    expect(await auctionHandler.handleComponent(interaction({ customId: 'auction:unknown:1' }), {}, env.db)).toBe(false);
++  });
++});
+diff --git a/tests/auction-engine.test.js b/tests/auction-engine.test.js
+index 94e2204..3a4ef95 100644
+--- a/tests/auction-engine.test.js
++++ b/tests/auction-engine.test.js
+@@ -254,6 +254,8 @@ describe('information hiding', () => {
+     expect(view.result.bids).toHaveLength(6);
+     expect(view.board.items.every(i => i.revealed)).toBe(true);
+     expect(view.result.items).toHaveLength(state.board.items.length);
++    expect(Array.isArray(view.result.swaps)).toBe(true);
++    for (const sw of view.result.swaps) expect(Object.keys(sw).sort()).toEqual(['from', 'idx', 'to']);
+   });
+ });
+ 
+diff --git a/tests/auction-runner.test.js b/tests/auction-runner.test.js
+new file mode 100644
+index 0000000..a95487d
+--- /dev/null
++++ b/tests/auction-runner.test.js
+@@ -0,0 +1,408 @@
++import { describe, it, expect, beforeEach, vi } from 'vitest';
++import { openDatabase } from '../src/shared/database.js';
++import { getOrCreateUser, verifyUserLedgerInvariant } from '../src/shared/transactions.js';
++import { applyCurse, getGlobalPlayerData } from '../src/modules/curse/database.js';
++import { getStash } from '../src/modules/stash/database.js';
++import { holdBid, getAuctionSettlement, getAuctionHeld } from '../src/modules/auction/economy.js';
++import { getAuctionRow } from '../src/modules/auction/persistence.js';
++import { createAuctionRunner } from '../src/modules/auction/runner.js';
++import { createAuctionContext } from '../src/modules/auction/core/pool.js';
++import { createRng } from '../src/modules/auction/core/rng.js';
++
++const ctx = createAuctionContext();
++const GUILD = '100000000000000001';
++const CHANNEL = '300000000000000001';
++const A = '200000000000000001';
++const B = '200000000000000002';
++const START = 1_000_000_000_000;
++const SEC = 1000;
++
++function setup({ seed = 'runner' } = {}) {
++  const db = openDatabase(':memory:');
++  const clock = { t: START };
++  const events = [];
++  const timers = [];
++  const makeRunner = (rngSeed = seed) => createAuctionRunner({
++    db,
++    ctx,
++    notifier: { update: (id, event) => events.push([id, event]) },
++    now: () => clock.t,
++    rng: createRng(rngSeed),
++    setTimer: (fn, delay) => {
++      const handle = { fn, delay, cleared: false };
++      timers.push(handle);
++      return handle;
++    },
++    clearTimer: handle => { handle.cleared = true; },
++  });
++  const users = { [A]: getOrCreateUser(db, GUILD, A, 1), [B]: getOrCreateUser(db, GUILD, B, 1) };
++  return { db, clock, events, timers, runner: makeRunner(), makeRunner, users };
++}
++
++const player = (id, name = `Player ${id.slice(-1)}`) => ({ discordUserId: id, name });
++const balance = (db, id) => db.prepare('SELECT balance FROM users WHERE guild_id = ? AND discord_user_id = ?').get(GUILD, id).balance;
++const eventsOf = (events, id) => events.filter(([i]) => i === id).map(([, e]) => e);
++
++async function startAuction(env, { channel = CHANNEL, joiners = [B] } = {}) {
++  const { runner, clock } = env;
++  const lobby = runner.createLobby({ guildId: GUILD, channelId: channel, creator: player(A), tier: 'bronze' });
++  expect(lobby.ok).toBe(true);
++  for (const id of joiners) expect((await runner.join(lobby.auctionId, player(id))).ok).toBe(true);
++  clock.t += 25 * SEC;
++  await runner.advance(lobby.auctionId);
++  return lobby.auctionId;
++}
++
++/** Move time forward in small steps until `predicate(view)` holds (or give up). */
++async function runUntil(env, id, predicate, { step = 3 * SEC, max = 400 } = {}) {
++  for (let i = 0; i < max; i++) {
++    const view = env.runner.getView(id, A);
++    if (predicate(view)) return view;
++    env.clock.t += step;
++    await env.runner.advance(id);
++  }
++  throw new Error('runUntil gave up');
++}
++
++const inBidding = view => view.status === 'active' && view.stage === 'bidding';
++const finished = view => view.status !== 'lobby' && view.status !== 'active';
++
++describe('lobby', () => {
++  let env;
++  beforeEach(() => { env = setup(); });
++
++  it('creates a lobby, auto-joins the creator and snapshots their Luck from the global player', () => {
++    getGlobalPlayerData(env.db, A);
++    env.db.prepare('UPDATE global_players SET luck = 2 WHERE discord_user_id = ?').run(A);
++
++    const lobby = env.runner.createLobby({ guildId: GUILD, channelId: CHANNEL, creator: player(A), tier: 'bronze' });
++    const view = env.runner.getView(lobby.auctionId, A);
++
++    expect(view).toMatchObject({ kind: 'lobby', status: 'lobby', tier: 'bronze', seats: 6 });
++    expect(view.players).toHaveLength(1);
++    expect(view.players[0]).toMatchObject({ discord_user_id: A, luck: 2 });
++    expect(view.deadlineMs).toBe(START + 20 * SEC);
++    expect(eventsOf(env.events, lobby.auctionId)).toEqual(['lobby']);
++  });
++
++  it('a cursed player joins with Luck -3', async () => {
++    applyCurse(env.db, B);
++    const lobby = env.runner.createLobby({ guildId: GUILD, channelId: CHANNEL, creator: player(A), tier: 'bronze' });
++    const joined = await env.runner.join(lobby.auctionId, player(B));
++    expect(joined).toMatchObject({ ok: true, luck: -3 });
++  });
++
++  it('enforces the join rules', async () => {
++    const lobby = env.runner.createLobby({ guildId: GUILD, channelId: CHANNEL, creator: player(A), tier: 'bronze' });
++    const id = lobby.auctionId;
++
++    expect(env.runner.createLobby({ guildId: GUILD, channelId: CHANNEL, creator: player(B), tier: 'bronze' }).reason)
++      .toBe('channel_busy');
++    expect(env.runner.createLobby({ guildId: GUILD, channelId: 'other', creator: player(A), tier: 'bronze' }).reason)
++      .toBe('already_in_auction');
++    expect(env.runner.createLobby({ guildId: GUILD, channelId: 'x', creator: player(B), tier: 'nope' }).reason)
++      .toBe('invalid_tier');
++
++    expect((await env.runner.join(id, player(A))).reason).toBe('already_joined');
++    expect((await env.runner.join('missing', player(B))).reason).toBe('not_found');
++
++    env.db.prepare('UPDATE users SET balance = 10 WHERE guild_id = ? AND discord_user_id = ?').run(GUILD, B);
++    expect((await env.runner.join(id, player(B))).reason).toBe('insufficient_funds');
++  });
++
++  it('refuses joins when the table is full or the window has closed', async () => {
++    const lobby = env.runner.createLobby({ guildId: GUILD, channelId: CHANNEL, creator: player(A), tier: 'bronze' });
++    for (let i = 3; i <= 7; i++) {
++      const id = `20000000000000000${i}`;
++      getOrCreateUser(env.db, GUILD, id, 1);
++      expect((await env.runner.join(lobby.auctionId, player(id))).ok).toBe(true);
++    }
++    getOrCreateUser(env.db, GUILD, B, 1);
++    expect((await env.runner.join(lobby.auctionId, player(B))).reason).toBe('table_full');
++
++    env.clock.t += 21 * SEC;
++    expect((await env.runner.join(lobby.auctionId, player(B))).reason).toBe('lobby_closed');
++  });
++
++  it('only the creator can start early; the table is filled with bots at start', async () => {
++    const lobby = env.runner.createLobby({ guildId: GUILD, channelId: CHANNEL, creator: player(A), tier: 'bronze' });
++    await env.runner.join(lobby.auctionId, player(B));
++
++    expect((await env.runner.startNow(lobby.auctionId, B)).reason).toBe('not_creator');
++    expect((await env.runner.startNow(lobby.auctionId, A)).ok).toBe(true);
++
++    const view = env.runner.getView(lobby.auctionId, A);
++    expect(view).toMatchObject({ kind: 'auction', status: 'active', stage: 'reveal_wait' });
++    const seats = view.auction.seats;
++    expect(seats).toHaveLength(6);
++    expect(seats.filter(s => s.kind === 'human').map(s => s.id)).toEqual([A, B]);
++    expect(new Set(seats.map(s => s.name)).size).toBe(6);
++    expect((await env.runner.startNow(lobby.auctionId, A)).reason).toBe('not_in_lobby');
++  });
++
++  it('starts by itself when the join window expires, and not before', async () => {
++    const lobby = env.runner.createLobby({ guildId: GUILD, channelId: CHANNEL, creator: player(A), tier: 'bronze' });
++    env.clock.t += 19 * SEC;
++    await env.runner.advance(lobby.auctionId);
++    expect(env.runner.getView(lobby.auctionId).status).toBe('lobby');
++
++    env.clock.t += 2 * SEC;
++    await env.runner.advance(lobby.auctionId);
++    expect(env.runner.getView(lobby.auctionId).status).toBe('active');
++    expect(eventsOf(env.events, lobby.auctionId)).toContain('active');
++  });
++});
++
++describe('timeline and bidding rules', () => {
++  let env;
++  let id;
++  beforeEach(async () => {
++    env = setup();
++    id = await startAuction(env);
++  });
++
++  it('reveals only when the countdown is over, then opens a 30 second bidding window', async () => {
++    expect((await env.runner.bid(id, A, 100)).reason).toBe('not_bidding');
++
++    const started = env.runner.getView(id, A);
++    expect(started.stage).toBe('reveal_wait');
++    expect(started.auction.board.items.some(i => i.revealed)).toBe(false);
++
++    env.clock.t = started.deadlineMs - 1;
++    await env.runner.advance(id);
++    expect(env.runner.getView(id, A).stage).toBe('reveal_wait');
++
++    env.clock.t = started.deadlineMs;
++    await env.runner.advance(id);
++    const bidding = env.runner.getView(id, A);
++    expect(bidding).toMatchObject({ stage: 'bidding', round: 1 });
++    expect(bidding.deadlineMs).toBe(started.deadlineMs + 30 * SEC);
++    expect(bidding.auction.board.items.some(i => i.revealed)).toBe(true);
++  });
++
++  it('validates bids, holds only raises\' differences and reads funds from the ledger', async () => {
++    await runUntil(env, id, inBidding);
++
++    expect((await env.runner.bid(id, 'stranger', 100)).reason).toBe('not_participant');
++    expect((await env.runner.bid(id, A, 49)).reason).toBe('below_opening');
++    expect((await env.runner.bid(id, A, 5000)).reason).toBe('insufficient_funds');
++
++    const first = await env.runner.bid(id, A, 100);
++    expect(first).toMatchObject({ ok: true, amount: 100, delta: 100, balanceAfter: 900 });
++    expect((await env.runner.bid(id, A, 100)).reason).toBe('not_a_raise');
++    expect((await env.runner.bid(id, A, 110)).reason).toBe('below_increment');
++
++    expect(await env.runner.bid(id, A, 160)).toMatchObject({ ok: true, delta: 60, balanceAfter: 840 });
++    expect(balance(env.db, A)).toBe(840);
++    expect(getAuctionHeld(env.db, id, env.users[A].id)).toBe(160);
++
++    // chips spent elsewhere mid-auction shrink what can still be bid
++    env.db.prepare('UPDATE users SET balance = 5 WHERE id = ?').run(env.users[A].id);
++    expect((await env.runner.bid(id, A, 220)).reason).toBe('insufficient_funds');
++    expect(verifyUserLedgerInvariant(env.db, env.users[B].id)).toBe(true);
++  });
++
++  it('refuses bids once the bidding deadline has passed', async () => {
++    const view = await runUntil(env, id, inBidding);
++    env.clock.t = view.deadlineMs;
++    expect((await env.runner.bid(id, A, 100)).reason).toBe('too_late');
++    expect(balance(env.db, A)).toBe(1000);
++  });
++
++  it('applies concurrent bids in order and keeps holds consistent', async () => {
++    await runUntil(env, id, inBidding);
++    const results = await Promise.all([
++      env.runner.bid(id, A, 100),
++      env.runner.bid(id, A, 150),
++      env.runner.bid(id, A, 200),
++    ]);
++    expect(results.every(r => r.ok)).toBe(true);
++    expect(getAuctionHeld(env.db, id, env.users[A].id)).toBe(200);
++    expect(balance(env.db, A)).toBe(800);
++    expect(env.runner.getView(id, A).auction.you.bid).toBe(200);
++  });
++
++  it('never shows other seats\' bids while the auction is running', async () => {
++    await runUntil(env, id, inBidding);
++    await env.runner.bid(id, B, 300);
++    const json = JSON.stringify(env.runner.getView(id, A));
++    expect(json).not.toContain('"bid":300');
++    expect(env.runner.getView(id, A).auction.you.bid).toBe(0);
++  });
++
++  it('keeps one timer armed for the next due moment and clears replaced ones', async () => {
++    const live = () => env.timers.filter(t => !t.cleared);
++    expect(live()).toHaveLength(1);
++    await runUntil(env, id, inBidding);
++    expect(live()).toHaveLength(1);
++    expect(env.timers.length).toBeGreaterThan(1);
++  });
++});
++
++describe('full auction', () => {
++  it('plays through to settlement with consistent chips and stash', async () => {
++    const env = setup({ seed: 'full-flow' });
++    const id = await startAuction(env);
++
++    let lastRound = 0;
++    const view = await runUntil(env, id, v => {
++      if (inBidding(v) && v.round !== lastRound) {
++        lastRound = v.round;
++        env.runner.bid(id, A, 100 + v.round * 40).catch(() => {});
++        env.runner.bid(id, B, 90 + v.round * 30).catch(() => {});
++      }
++      return finished(v);
++    });
++
++    expect(view.status).toBe('settled');
++    const result = view.auction.result;
++    const settlement = getAuctionSettlement(env.db, id);
++    expect(settlement.outcome).toBe(result.outcome);
++    expect(eventsOf(env.events, id).filter(e => e === 'settled')).toHaveLength(1);
++
++    const winner = result.winner;
++    for (const uid of [A, B]) {
++      const paid = winner && winner.seatId === uid ? winner.price : 0;
++      expect(balance(env.db, uid)).toBe(1000 - paid);
++      expect(verifyUserLedgerInvariant(env.db, env.users[uid].id)).toBe(true);
++    }
++    const stashed = uid => getStash(env.db, env.users[uid].id).reduce((s, r) => s + r.quantity, 0);
++    expect(stashed(A) + stashed(B)).toBe(winner && winner.kind === 'human' ? result.items.length : 0);
++    expect(result.bids).toHaveLength(6);
++    expect(env.timers.filter(t => !t.cleared)).toHaveLength(0);
++  });
++
++  it('a decisive bid triggers an early win and the winner pays exactly that bid', async () => {
++    const env = setup({ seed: 'early' });
++    env.db.prepare('UPDATE users SET balance = 100000 WHERE id = ?').run(env.users[A].id);
++    const id = await startAuction(env);
++
++    await runUntil(env, id, inBidding);
++    expect((await env.runner.bid(id, A, 5000)).ok).toBe(true);
++    const view = await runUntil(env, id, finished);
++
++    expect(view.status).toBe('settled');
++    expect(view.auction.result).toMatchObject({ reason: 'early_win', round: 1 });
++    expect(view.auction.result.winner).toMatchObject({ seatId: A, price: 5000 });
++    expect(balance(env.db, A)).toBe(95000);
++    expect(balance(env.db, B)).toBe(1000);
++    expect(getStash(env.db, env.users[A].id).reduce((s, r) => s + r.quantity, 0)).toBe(view.auction.result.items.length);
++  });
++});
++
++describe('restart recovery', () => {
++  it('resumes a bidding auction from the database and finishes without double settlement', async () => {
++    const env = setup({ seed: 'restart' });
++    const id = await startAuction(env);
++    const mid = await runUntil(env, id, v => inBidding(v) && v.round === 2);
++    await env.runner.bid(id, A, 200);
++
++    const before = JSON.parse(getAuctionRow(env.db, id).state_json);
++    env.runner.clearAllTimers();
++
++    const rebooted = env.makeRunner('after-restart');
++    env.timers.length = 0;
++    const summary = await rebooted.recover();
++    expect(summary).toEqual({ resumed: [id], cancelled: [] });
++    expect(env.timers.filter(t => !t.cleared).length).toBe(1);
++    expect(eventsOf(env.events, id)).toContain('recovered');
++
++    // bot decisions made before the restart are still there
++    const after = JSON.parse(getAuctionRow(env.db, id).state_json);
++    for (const seat of before.seats.filter(s => s.kind === 'bot')) {
++      expect(after.seats.find(s => s.id === seat.id).bot.decisions).toMatchObject(seat.bot.decisions);
++    }
++    expect(after.seats.find(s => s.id === A).bid).toBe(200);
++    expect(mid.round).toBe(2);
++
++    env.runner = rebooted;
++    const done = await runUntil(env, id, finished);
++    expect(done.status).toBe('settled');
++    expect(eventsOf(env.events, id).filter(e => e === 'settled')).toHaveLength(1);
++    expect(verifyUserLedgerInvariant(env.db, env.users[A].id)).toBe(true);
++    expect(verifyUserLedgerInvariant(env.db, env.users[B].id)).toBe(true);
++  });
++
++  it('after a long outage the overdue phase closes and the next one gets a fresh window', async () => {
++    const env = setup({ seed: 'outage' });
++    const id = await startAuction(env);
++    await runUntil(env, id, inBidding);
++    await env.runner.bid(id, A, 150);
++    env.runner.clearAllTimers();
++
++    env.clock.t += 60 * 60 * SEC;
++    const rebooted = env.makeRunner('late');
++    await rebooted.recover();
++
++    // players are not punished for the downtime: bidding closed, the next reveal starts a fresh countdown
++    const view = rebooted.getView(id, A);
++    expect(view).toMatchObject({ status: 'active', stage: 'reveal_wait', round: 1 });
++    expect(view.deadlineMs).toBe(env.clock.t + 10 * SEC);
++    expect(view.auction.you.bid).toBe(150);
++
++    env.runner = rebooted;
++    const done = await runUntil(env, id, finished);
++    expect(done.status).toBe('settled');
++    expect(getAuctionSettlement(env.db, id)).not.toBeNull();
++    expect(verifyUserLedgerInvariant(env.db, env.users[A].id)).toBe(true);
++  });
++
++  it('refunds and cancels an auction whose holds no longer match its state', async () => {
++    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
++    const env = setup({ seed: 'tamper' });
++    const id = await startAuction(env);
++    await runUntil(env, id, inBidding);
++    await env.runner.bid(id, A, 200);
++    expect(balance(env.db, A)).toBe(800);
++
++    const row = getAuctionRow(env.db, id);
++    const state = JSON.parse(row.state_json);
++    state.seats.find(s => s.id === A).bid = 400; // state claims more than the ledger holds
++    env.db.prepare('UPDATE auctions SET state_json = ? WHERE id = ?').run(JSON.stringify(state), id);
++    env.runner.clearAllTimers();
++
++    const rebooted = env.makeRunner('tamper-2');
++    const summary = await rebooted.recover();
++    expect(summary.cancelled).toEqual([id]);
++    expect(getAuctionRow(env.db, id).status).toBe('cancelled');
++    expect(getAuctionSettlement(env.db, id).outcome).toBe('cancelled');
++    expect(balance(env.db, A)).toBe(1000);
++    expect(eventsOf(env.events, id)).toContain('cancelled');
++    expect(errors).toHaveBeenCalled();
++    errors.mockRestore();
++  });
++
++  it('ignores finished auctions', async () => {
++    const env = setup({ seed: 'finished' });
++    const id = await startAuction(env);
++    await runUntil(env, id, finished);
++    const summary = await env.makeRunner().recover();
++    expect(summary).toEqual({ resumed: [], cancelled: [] });
++    expect(getAuctionRow(env.db, id).status).toBe('settled');
++  });
++});
++
++describe('fail-safe', () => {
++  it('cancels and refunds everyone when settlement finds a hold it cannot account for', async () => {
++    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
++    const env = setup({ seed: 'failsafe' });
++    const id = await startAuction(env);
++    await runUntil(env, id, inBidding);
++    await env.runner.bid(id, A, 100);
++
++    // a stray hold for a player who never bid in the engine state
++    expect(holdBid(env.db, { guildId: GUILD, discordUserId: B, auctionId: id, bidSeq: 999, delta: 30 }).ok).toBe(true);
++    expect(balance(env.db, B)).toBe(970);
++
++    await runUntil(env, id, finished);
++    expect(getAuctionRow(env.db, id).status).toBe('cancelled');
++    expect(getAuctionSettlement(env.db, id).outcome).toBe('cancelled');
++    expect(balance(env.db, A)).toBe(1000);
++    expect(balance(env.db, B)).toBe(1000);
++    expect(eventsOf(env.events, id)).toContain('cancelled');
++    expect(verifyUserLedgerInvariant(env.db, env.users[A].id)).toBe(true);
++    expect(verifyUserLedgerInvariant(env.db, env.users[B].id)).toBe(true);
++    expect(errors).toHaveBeenCalled();
++    errors.mockRestore();
++  });
++});
+diff --git a/tests/numbers.test.js b/tests/numbers.test.js
+new file mode 100644
+index 0000000..9669b4a
+--- /dev/null
++++ b/tests/numbers.test.js
+@@ -0,0 +1,17 @@
++import { describe, it, expect } from 'vitest';
++import { parseWholeNumber } from '../src/shared/numbers.js';
++
++describe('parseWholeNumber', () => {
++  it('accepts plain digits and well-formed thousands separators', () => {
++    for (const [input, expected] of [
++      ['0', 0], ['7', 7], [' 120 ', 120], ['1000', 1000],
++      ['1.000', 1000], ['1,000', 1000], ['1_000', 1000], ['1 000', 1000], ['12.345.678', 12345678],
++    ]) expect(parseWholeNumber(input)).toBe(expected);
++  });
++
++  it('rejects decimals, malformed separators, signs, letters and empty input', () => {
++    for (const bad of ['1.5', '1,5', '12.34', '1.00', '1..000', '.5', '5.', '-5', '+5', 'abc', '1e3', '', '   ', '1.5x']) {
++      expect(Number.isNaN(parseWholeNumber(bad))).toBe(true);
++    }
++  });
++});
+diff --git a/tests/stash-handler.test.js b/tests/stash-handler.test.js
+new file mode 100644
+index 0000000..803e1f0
+--- /dev/null
++++ b/tests/stash-handler.test.js
+@@ -0,0 +1,133 @@
++import { describe, it, expect, beforeEach, vi } from 'vitest';
++import { openDatabase, runImmediate } from '../src/shared/database.js';
++import { getOrCreateUser } from '../src/shared/transactions.js';
++import { addItemsInTx, getStash } from '../src/modules/stash/database.js';
++import * as stash from '../src/modules/stash/handler.js';
++
++const GUILD = '100000000000000001';
++const U = '200000000000000001';
++
++describe('/stash', () => {
++  let db;
++  let user;
++
++  const interaction = (overrides = {}) => ({
++    user: { id: U }, guildId: GUILD, id: `i-${Math.random()}`,
++    reply: vi.fn(), update: vi.fn(), showModal: vi.fn(),
++    ...overrides,
++  });
++  const give = items => runImmediate(db, () => addItemsInTx(db, user.id, items, 5));
++  const balance = () => db.prepare('SELECT balance FROM users WHERE id = ?').get(user.id).balance;
++  const sellSubmit = (itemId, qty) => interaction({ customId: `stash:sell:${itemId}`, fields: { getTextInputValue: () => qty } });
++  const lastReply = i => i.reply.mock.calls.at(-1)[0];
++
++  beforeEach(() => {
++    db = openDatabase(':memory:');
++    user = getOrCreateUser(db, GUILD, U, 1);
++  });
++
++  it('shows an empty stash without controls', async () => {
++    const i = interaction({ commandName: 'stash' });
++    await stash.handleCommand(i, db);
++    expect(lastReply(i)).toMatchObject({ ephemeral: true, components: [] });
++    expect(JSON.stringify(lastReply(i).embeds[0].toJSON())).toContain('empty');
++  });
++
++  it('lists stacks with value and offers only sellable items in the select menu', async () => {
++    give([{ itemId: 'epic_2x2_a', quantity: 3 }, { itemId: 'common_1x1_a', quantity: 2 }]);
++    db.prepare('UPDATE stash_items SET reserved = 2 WHERE user_id = ? AND item_id = ?').run(user.id, 'common_1x1_a');
++
++    const payload = stash.buildStashPayload(getStash(db, user.id));
++    const text = JSON.stringify(payload.embeds[0].toJSON());
++    expect(text).toContain('×3');
++    expect(text).toContain('(2 locked)');
++
++    const menu = payload.components[0].toJSON().components[0];
++    expect(menu.custom_id).toBe('stash:select');
++    expect(menu.options.map(o => o.value)).toEqual(['epic_2x2_a']); // the locked stack has nothing to sell
++  });
++
++  it('paginates large stashes', () => {
++    const rows = Array.from({ length: 25 }, (_, i) => ({
++      itemId: i % 2 ? 'epic_2x2_a' : 'rare_1x1_a', quantity: 1, reserved: 0, available: 1,
++    }));
++    const page0 = stash.buildStashPayload(rows, 0, 10);
++    const nav = page0.components.at(-1).toJSON().components;
++    expect(nav.map(b => [b.custom_id, b.disabled])).toEqual([['stash:page:-1', true], ['stash:page:1', false]]);
++
++    const last = stash.buildStashPayload(rows, 99, 10).components.at(-1).toJSON().components;
++    expect(last.map(b => b.disabled)).toEqual([false, true]);
++  });
++
++  it('page buttons update the same message', async () => {
++    give([{ itemId: 'epic_2x2_a', quantity: 1 }]);
++    const i = interaction({ customId: 'stash:page:0' });
++    expect(await stash.handleComponent(i, {}, db)).toBe(true);
++    expect(i.update).toHaveBeenCalledTimes(1);
++  });
++
++  it('selecting an item opens a quantity modal; unavailable items are refused', async () => {
++    give([{ itemId: 'epic_2x2_a', quantity: 4 }]);
++    const pick = interaction({ customId: 'stash:select', values: ['epic_2x2_a'] });
++    await stash.handleComponent(pick, {}, db);
++    const modal = pick.showModal.mock.calls[0][0].toJSON();
++    expect(modal.custom_id).toBe('stash:sell:epic_2x2_a');
++    expect(modal.components[0].components[0].value).toBe('1');
++
++    const gone = interaction({ customId: 'stash:select', values: ['rare_1x1_a'] });
++    await stash.handleComponent(gone, {}, db);
++    expect(lastReply(gone).content).toContain('no longer have');
++    expect(gone.showModal).not.toHaveBeenCalled();
++  });
++
++  it('sells a quantity, and "all" sells everything available, paying the item value', async () => {
++    give([{ itemId: 'epic_2x2_a', quantity: 5 }]); // value 81 each
++    db.prepare('UPDATE stash_items SET reserved = 1 WHERE user_id = ?').run(user.id);
++
++    const some = sellSubmit('epic_2x2_a', '2');
++    await stash.handleComponent(some, {}, db);
++    expect(lastReply(some)).toMatchObject({ ephemeral: true });
++    expect(lastReply(some).content).toContain('Sold 2×');
++    expect(balance()).toBe(1000 + 162);
++
++    const all = sellSubmit('epic_2x2_a', 'ALL');
++    await stash.handleComponent(all, {}, db);
++    expect(lastReply(all).content).toContain('Sold 2×'); // 5 - 1 reserved - 2 sold = 2 left
++    expect(balance()).toBe(1000 + 162 + 162);
++    expect(getStash(db, user.id)).toEqual([{ itemId: 'epic_2x2_a', quantity: 1, reserved: 1, available: 0 }]);
++  });
++
++  it('rejects bad quantities, over-selling and unknown items without paying anything', async () => {
++    give([{ itemId: 'epic_2x2_a', quantity: 2 }]);
++    for (const bad of ['abc', '0', '-1', '1.5']) {
++      const i = sellSubmit('epic_2x2_a', bad);
++      await stash.handleComponent(i, {}, db);
++      expect(lastReply(i).content).toContain('whole number');
++    }
++    const tooMany = sellSubmit('epic_2x2_a', '3');
++    await stash.handleComponent(tooMany, {}, db);
++    expect(lastReply(tooMany).content).toBe('Not enough items available to sell.');
++
++    give([{ itemId: 'mystery_item', quantity: 1 }]);
++    const unknown = sellSubmit('mystery_item', '1');
++    await stash.handleComponent(unknown, {}, db);
++    expect(lastReply(unknown).content).toBe('That item cannot be sold.');
++    expect(balance()).toBe(1000);
++  });
++
++  it('replaying the same interaction never pays twice', async () => {
++    give([{ itemId: 'epic_2x2_a', quantity: 5 }]);
++    const i = sellSubmit('epic_2x2_a', '1');
++    await stash.handleComponent(i, {}, db);
++    await stash.handleComponent(i, {}, db);
++    expect(lastReply(i).content).toBe('This sale has already been processed.');
++    expect(balance()).toBe(1081);
++  });
++
++  it('ignores commands and components that are not its own', async () => {
++    const other = interaction({ commandName: 'auction' });
++    await stash.handleCommand(other, db);
++    expect(other.reply).not.toHaveBeenCalled();
++    expect(await stash.handleComponent(interaction({ customId: 'auction:join:1' }), {}, db)).toBe(false);
++  });
++});
+-- 
+2.43.0
+

@@ -22,15 +22,15 @@ export function getPlayers(db, auctionId) {
     .all(auctionId);
 }
 
-/** The open (lobby/active) auction a user is currently part of, if any. */
-export function findOpenAuctionForUser(db, discordUserId) {
+/** The open (lobby/active) auction a user is currently part of in this guild, if any. */
+export function findOpenAuctionForUser(db, guildId, discordUserId) {
   return db.prepare(`
     SELECT a.*
     FROM auctions a
     JOIN auction_players p ON p.auction_id = a.id
-    WHERE p.discord_user_id = ? AND a.status IN ('lobby', 'active')
+    WHERE a.guild_id = ? AND p.discord_user_id = ? AND a.status IN ('lobby', 'active')
     LIMIT 1
-  `).get(discordUserId) ?? null;
+  `).get(guildId, discordUserId) ?? null;
 }
 
 export function insertLobby(db, { id, guildId, channelId, creatorDiscordId, tier, deadlineMs, now }) {

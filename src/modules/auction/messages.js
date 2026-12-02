@@ -1,4 +1,5 @@
 import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, AttachmentBuilder } from 'discord.js';
+import { getEmoji, getTierEmoji, getBotEmoji } from '../../shared/emojis.js';
 import { BOT_ROSTER } from './core/bots.js';
 import { renderBoardGrid, renderLegend } from './text-board.js';
 
@@ -8,23 +9,41 @@ const cap = s => s[0].toUpperCase() + s.slice(1);
 const num = n => Number(n).toLocaleString('en-US');
 const unix = ms => Math.floor(ms / 1000);
 const rel = ms => `<t:${unix(ms)}:R>`;
-const seatLabel = seat => (seat.kind === 'human' ? `<@${seat.id}>` : `${seat.name} [BOT]`);
+const seatLabel = (seat, showBid = false) => {
+  let base;
+  if (seat.kind === 'human') {
+    const playerIcon = getEmoji('auction_player', '');
+    base = `${playerIcon ? `${playerIcon} ` : ''}<@${seat.id}>`;
+  } else {
+    const botIcon = getBotEmoji(seat.id);
+    base = `${botIcon ? `${botIcon} ` : ''}${seat.name}`;
+  }
+  return showBid && seat.bid > 0 ? `${base} — \`${num(seat.bid)}\`` : base;
+};
 const quoteOf = name => BOT_ROSTER.find(b => b.name === name)?.quotes;
+const tierTitle = (prefix, tier) => {
+  const icon = getTierEmoji(tier);
+  return `${icon ? `${icon} ` : ''}${prefix} · ${cap(tier)} Room`;
+};
 
 function buttons(...defs) {
   return new ActionRowBuilder().addComponents(
-    defs.map(d => new ButtonBuilder()
-      .setCustomId(d.id)
-      .setLabel(d.label)
-      .setStyle(d.style ?? ButtonStyle.Secondary)
-      .setDisabled(Boolean(d.disabled)))
+    defs.map(d => {
+      const btn = new ButtonBuilder()
+        .setCustomId(d.id)
+        .setLabel(d.label)
+        .setStyle(d.style ?? ButtonStyle.Secondary)
+        .setDisabled(Boolean(d.disabled));
+      if (d.emoji) btn.setEmoji(d.emoji);
+      return btn;
+    })
   );
 }
 
-/** With a rendered image only the legend is text; without one the ASCII grid is the fallback. */
-function boardBlock(board, withImage) {
-  const legend = `\`\`\`\n${renderLegend(board)}\n\`\`\``;
-  return withImage ? legend : `\`\`\`\n${renderBoardGrid(board)}\n\`\`\`\n${legend}`;
+/** With a rendered image the legend uses rich markdown so custom rarity/item emojis render. */
+function boardBlock(board, withImage, swappedIdx = null) {
+  if (withImage) return renderLegend(board, { rich: true, swappedIdx });
+  return `\`\`\`\n${renderBoardGrid(board)}\n\`\`\`\n\`\`\`\n${renderLegend(board)}\n\`\`\``;
 }
 
 /** Attach the rendered board (as board.png) and point the embed image at it. */
@@ -38,7 +57,7 @@ export function buildLobbyPayload(view) {
   const { tierConfig: t } = view;
   const embed = new EmbedBuilder()
     .setColor(COLORS.lobby)
-    .setTitle(`Auction · ${cap(view.tier)} Room`)
+    .setTitle(tierTitle('Auction', view.tier))
     .setDescription(
       'Hidden bids, five rounds, one winner takes the whole board.\n' +
       `Join window closes ${rel(view.deadlineMs)}.`
@@ -64,26 +83,28 @@ export function buildActivePayload(view, { boardImage = null } = {}) {
   const bidding = view.stage === 'bidding';
   const hidden = a.board.items.filter(i => !i.revealed).length;
 
+  const timerIcon = getEmoji('hourglass', '');
+  const timerPrefix = timerIcon ? `${timerIcon} ` : '';
   const header = bidding
-    ? `**Round ${view.round}/${view.totalRounds}** · bidding closes ${rel(view.deadlineMs)}`
-    : `**Round ${view.round + 1}/${view.totalRounds}** · reveal ${rel(view.deadlineMs)}`;
+    ? `**Round ${view.round}/${view.totalRounds}** · ${timerPrefix}bidding closes ${rel(view.deadlineMs)}`
+    : `**Round ${view.round + 1}/${view.totalRounds}** · ${timerPrefix}reveal ${rel(view.deadlineMs)}`;
 
   const embed = new EmbedBuilder()
     .setColor(COLORS.active)
-    .setTitle(`Auction · ${cap(view.tier)} Room`)
+    .setTitle(tierTitle('Auction', view.tier))
     .setDescription(`${header}\n${boardBlock(a.board, Boolean(boardImage))}`)
     .addFields(
       { name: 'Revealed value', value: `\`${num(a.revealedValue)}\``, inline: true },
       { name: 'Still hidden', value: `\`${hidden}\` items`, inline: true },
       { name: 'Stakes', value: `Open \`${num(t.openingBid)}\` · raise \`+${num(t.minRaiseIncrement)}\``, inline: true },
-      { name: 'Seats', value: a.seats.map(seatLabel).join('\n') },
+      { name: 'Seats', value: a.seats.map(s => seatLabel(s, true)).join('\n') },
     )
-    .setFooter({ text: 'Bids stay hidden until the auction ends. Items still hidden at the end are unveiled after bidding.' });
+    .setFooter({ text: 'Bids are revealed after each round closes. Unrevealed items are unveiled at the end.' });
 
   return withBoardImage({
     embeds: [embed],
     components: [buttons(
-      { id: `auction:bid:${view.id}`, label: 'Place Bid', style: ButtonStyle.Primary, disabled: !bidding },
+      { id: `auction:bid:${view.id}`, label: 'Place Bid', style: ButtonStyle.Primary, emoji: getEmoji('auction_gavel') || undefined, disabled: !bidding || Boolean(a.you?.hasBidThisRound) },
       { id: `auction:mine:${view.id}`, label: 'My Status' },
     )],
   }, embed, boardImage);
@@ -103,8 +124,9 @@ export function buildSettledPayload(view, { boardImage = null } = {}) {
     outcome = `${seatLabel(winnerSeat)} won for \`${num(r.winner.price)}\` chips. The items vanished with the bot.${quote ? `\n> *${quote}*` : ''}`;
   }
 
+  const earlyIcon = getEmoji('auction_early_win', '');
   const ended = r.reason === 'early_win'
-    ? `Ended early in round ${r.round} (early win).`
+    ? `${earlyIcon ? `${earlyIcon} ` : ''}Ended early in round ${r.round} (early win).`
     : 'Went the full five rounds.';
 
   const bids = [...r.bids]
@@ -115,22 +137,18 @@ export function buildSettledPayload(view, { boardImage = null } = {}) {
       return `${i + 1}. ${seatLabel(seat)} — \`${num(b.amount)}\`${r.winner?.seatId === b.seatId ? ' ✓' : ''}`;
     });
 
+  const gavelIcon = getEmoji('auction_gavel', '');
   const fields = [
     { name: 'Board value', value: `\`${num(r.totalValue)}\``, inline: true },
     { name: 'Result', value: r.winner ? `\`${num(r.totalValue - r.winner.price)}\` vs price` : '—', inline: true },
-    { name: 'Bids', value: bids.length ? bids.join('\n') : 'None' },
+    { name: `${gavelIcon ? `${gavelIcon} ` : ''}Bids`, value: bids.length ? bids.join('\n') : 'None' },
   ];
-  if (r.swaps.length > 0) {
-    fields.push({
-      name: 'Final Unveil',
-      value: r.swaps.map(sw => `${sw.from} → **${sw.to}**`).join('\n'),
-    });
-  }
+  const swappedIdx = new Set((r.swaps ?? []).map(sw => sw.idx));
 
   const embed = new EmbedBuilder()
     .setColor(COLORS.settled)
-    .setTitle(`Auction settled · ${cap(view.tier)} Room`)
-    .setDescription(`${outcome}\n${ended}\n${boardBlock(a.board, Boolean(boardImage))}`)
+    .setTitle(tierTitle('Auction settled', view.tier))
+    .setDescription(`${outcome}\n${ended}\n${boardBlock(a.board, Boolean(boardImage), swappedIdx)}`)
     .addFields(fields);
 
   return withBoardImage({ embeds: [embed], components: [] }, embed, boardImage);
@@ -139,7 +157,7 @@ export function buildSettledPayload(view, { boardImage = null } = {}) {
 export function buildCancelledPayload(view) {
   const embed = new EmbedBuilder()
     .setColor(COLORS.cancelled)
-    .setTitle(`Auction cancelled · ${cap(view.tier)} Room`)
+    .setTitle(tierTitle('Auction cancelled', view.tier))
     .setDescription('This auction was cancelled. Every bid held for it has been refunded.');
   return { embeds: [embed], components: [] };
 }

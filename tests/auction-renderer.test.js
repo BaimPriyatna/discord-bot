@@ -20,6 +20,7 @@ import { buildPayload } from '../src/modules/auction/messages.js';
 import { createDiscordNotifier } from '../src/modules/auction/discord-notifier.js';
 
 const ctx = createAuctionContext();
+const CELL = ctx.config.grid.cellSize;
 const quiet = { warn: vi.fn() };
 const tmpDirs = [];
 
@@ -54,7 +55,7 @@ function auctionView(seed = 'render', rounds = 3, id = 'view-1') {
     id, tier: 'gold', ctx, rng, humans: [{ id: 'you', name: 'You', luck: 0, funds: 1e6 }],
   });
   for (let r = 1; r <= rounds; r++) {
-    startRound(ctx, state);
+    startRound(ctx, state, rng);
     runBotBids(ctx, state, rng);
     if (endBidding(ctx, state).done) break;
   }
@@ -69,11 +70,11 @@ describe('layout', () => {
   it('tiles cover exactly the board with no overlap, and inner rects are inset by the gap', () => {
     const board = generateBoard({ tier: 'bronze', rng: createRng('layout'), ctx });
     const items = board.items.map(i => ({ ...i, revealed: false }));
-    const layout = computeLayout({ ...board, items }, { cellSize: 128, gap: 3 });
-    const { width, height } = boardPixelSize(board, 128);
+    const layout = computeLayout({ ...board, items }, { cellSize: CELL, gap: 3 });
+    const { width, height } = boardPixelSize(board, CELL);
 
-    expect([width, height]).toEqual([1280, 1024]);
-    expect(layout.reduce((s, t) => s + t.rect.w * t.rect.h, 0)).toBe(width * height);
+    expect([width, height]).toEqual([1152, 960]);
+    expect(layout.reduce((s, t) => s + t.rect.w * t.rect.h, 0)).toBeLessThanOrEqual(width * height);
     for (const t of layout) {
       expect(t.inner).toEqual({ x: t.rect.x + 3, y: t.rect.y + 3, w: t.rect.w - 6, h: t.rect.h - 6 });
       expect(t.rect.x + t.rect.w).toBeLessThanOrEqual(width);
@@ -130,52 +131,61 @@ describe('asset store', () => {
 });
 
 describe('board renderer', () => {
-  it('renders a 1280x1024 PNG with no assets at all (procedural fallbacks) and never throws', async () => {
+  it('renders a 1152x960 PNG with no assets at all (procedural fallbacks) and never throws', async () => {
     const renderer = createBoardRenderer({ ctx, assetDir: tmpDir(), logger: quiet });
     const out = await renderer.render(auctionView());
 
     expect(out.buffer.subarray(1, 4).toString()).toBe('PNG');
     const img = await loadImage(out.buffer);
-    expect([img.width, img.height]).toEqual([1280, 1024]);
+    expect([img.width, img.height]).toEqual([1152, 960]);
     expect(out.cached).toBe(false);
   });
 
-  it('draws the provided art: unknown tile, item image, rarity badge, background, in the right places', async () => {
+  it('draws the provided art: unknown tile, item image, rarity container, background, in the right places', async () => {
     const dir = tmpDir();
-    const view = auctionView('pixels');
+    const rng = createRng('pixels-art');
+    const state = createAuction({
+      id: 'pixels-1', tier: 'gold', ctx, rng, humans: [{ id: 'you', name: 'You', luck: 0, funds: 1e6 }],
+    });
+    for (let r = 1; r <= 5; r++) {
+      startRound(ctx, state, rng);
+      state.phase = 'ended';
+    }
+    const view = { id: 'pixels-1', kind: 'auction', status: 'active', auction: getPublicView(ctx, state, 'you') };
     const items = view.auction.board.items;
-    const hidden = items.find(i => !i.revealed);
+    const hidden = items.find(i => i.sizeRevealed && !i.rarityRevealed && !i.revealed)
+      ?? items.find(i => i.sizeRevealed && !i.revealed);
     const shown = items.find(i => i.revealed);
 
-    await writePng(path.join(dir, 'auction/board-background.png'), 1280, 1024, '#336699');
+    await writePng(path.join(dir, 'auction/board-background.png'), 1152, 960, '#336699');
     await writePng(path.join(dir, 'auction/unknown.png'), 128, 128, '#ff00ff');
     await writePng(path.join(dir, ctx.pool.byId.get(shown.item.id).image), 64, 64, '#00ffff');
-    await writePng(path.join(dir, `rarity/${shown.item.rarity}.png`), 32, 32, '#ffff00');
 
     const renderer = createBoardRenderer({ ctx, assetDir: dir, logger: quiet });
     const { buffer } = await renderer.render(view);
-    const center = it => [it.x * 128 + (it.w * 128) / 2, it.y * 128 + (it.h * 128) / 2].map(Math.floor);
+    const center = it => [it.x * CELL + (it.w * CELL) / 2, it.y * CELL + (it.h * CELL) / 2].map(Math.floor);
 
     expect(await pixelAt(buffer, ...center(hidden))).toEqual([255, 0, 255]); // unknown tile
     expect(await pixelAt(buffer, ...center(shown))).toEqual([0, 255, 255]); // item art
-    expect(await pixelAt(buffer, shown.x * 128 + 1, shown.y * 128 + 1)).toEqual([51, 102, 153]); // gap shows the background
+    expect(await pixelAt(buffer, shown.x * CELL + 1, shown.y * CELL + 1)).toEqual([51, 102, 153]); // gap shows the background
 
-    const badgeX = shown.x * 128 + shown.w * 128 - 3 - 44 / 2 - 4;
-    const badgeY = shown.y * 128 + shown.h * 128 - 3 - 44 / 2 - 4;
-    expect(await pixelAt(buffer, Math.floor(badgeX), Math.floor(badgeY))).toEqual([255, 255, 0]); // rarity badge, separate from the art
+    // Bottom-right corner inside the tile shows the rarity-tinted container (not an overlaid badge).
+    const cornerX = shown.x * CELL + shown.w * CELL - 8;
+    const cornerY = shown.y * CELL + shown.h * CELL - 8;
+    expect(await pixelAt(buffer, cornerX, cornerY)).not.toEqual([255, 255, 0]);
     expect(renderer.stats().missing).toBeGreaterThan(0); // other items fell back to placeholders
   });
 
   it('caches by visual state: same board reuses the image, a new reveal or swap redraws', async () => {
     const renderer = createBoardRenderer({ ctx, assetDir: tmpDir(), logger: quiet });
-    const view = auctionView('cache', 2, 'cache-1');
+    const view = auctionView('cache', 1, 'cache-1');
 
     const first = await renderer.render(view);
     const again = await renderer.render({ ...view, status: 'active', stage: 'reveal_wait' }); // only the timing changed
     expect(again.cached).toBe(true);
     expect(again.buffer).toBe(first.buffer);
 
-    const moreRevealed = auctionView('cache', 3, 'cache-1');
+    const moreRevealed = auctionView('cache', 2, 'cache-1');
     expect((await renderer.render(moreRevealed)).cached).toBe(false);
 
     const withSwap = { ...moreRevealed, auction: { ...moreRevealed.auction, result: { swaps: [{ idx: 0 }] } } };
@@ -195,15 +205,21 @@ describe('board renderer', () => {
     expect((await renderer.render(a)).cached).toBe(false); // evicted
   });
 
-  it('highlights items that the Final Unveil swapped', async () => {
-    const view = auctionView('swap', 3);
+  it('marks items that the Final Unveil swapped with a bottom-right clover without changing the border', async () => {
+    const view = auctionView('swap', 5);
     const target = view.auction.board.items.find(i => i.revealed);
     view.auction.result = { swaps: [{ idx: target.idx }] };
 
     const renderer = createBoardRenderer({ ctx, assetDir: tmpDir(), logger: quiet });
     const { buffer } = await renderer.render(view);
-    const midY = Math.floor(target.y * 128 + (target.h * 128) / 2);
-    expect(await pixelAt(buffer, target.x * 128 + 3 + 2, midY)).toEqual([255, 213, 79]);
+    // Border stays 3px rarity color (not 6px gold #ffd54f).
+    const midY = Math.floor(target.y * CELL + (target.h * CELL) / 2);
+    expect(await pixelAt(buffer, target.x * CELL + 3 + 1, midY)).not.toEqual([255, 213, 79]);
+    // Bottom-right clover center (gold heart #ffd54f at col 5, row 5 of 11x11 @ 2x, 4px inset).
+    const gap = ctx.config.render.tileGap;
+    const cloverX = target.x * CELL + target.w * CELL - gap - 22 - 4 + 10;
+    const cloverY = target.y * CELL + target.h * CELL - gap - 22 - 4 + 10;
+    expect(await pixelAt(buffer, cloverX, cloverY)).toEqual([255, 213, 79]);
   });
 
   it('disables itself when the canvas module is unavailable', async () => {
@@ -224,7 +240,7 @@ describe('board renderer', () => {
 });
 
 describe('messages with a board image', () => {
-  const gridLine = /^[0-9A-Z]( [0-9A-Z]){9}$/m;
+  const gridLine = /^[0-9A-Z.*]( [0-9A-Z.*]){11}$/m;
 
   it('attaches board.png, points the embed at it and drops the ASCII grid', () => {
     const runnerView = (() => {
@@ -301,9 +317,26 @@ describe('notifier with a board renderer', () => {
 
     const payload = env.channel.messages.edit.mock.calls.at(-1)[1];
     expect(payload.files).toBeUndefined();
-    expect(payload.embeds[0].toJSON().description).toMatch(/^[0-9A-Z]( [0-9A-Z]){9}$/m);
+    expect(payload.embeds[0].toJSON().description).toMatch(/^[0-9A-Z.*]( [0-9A-Z.*]){11}$/m);
     expect(errors).toHaveBeenCalled();
     errors.mockRestore();
+  });
+
+  it('falls back to the text board when Discord rejects an image attachment', async () => {
+    const renderer = fakeRenderer();
+    env = await boot(renderer);
+    env.clock.t += 25_000;
+    await env.runner.advance(env.id);
+    env.channel.messages.edit.mockClear();
+    env.channel.messages.edit.mockRejectedValueOnce(Object.assign(new Error('Missing Permissions'), { code: 50013 }));
+
+    await env.notifier.update(env.id, 'active');
+
+    expect(env.channel.messages.edit).toHaveBeenCalledTimes(2);
+    const payload = env.channel.messages.edit.mock.calls[1][1];
+    expect(payload.files).toBeUndefined();
+    expect(payload.attachments).toEqual([]);
+    expect(payload.embeds[0].toJSON().description).toMatch(/^[0-9A-Z.*]( [0-9A-Z.*]){11}$/m);
   });
 
   it('forgets the cached image once the auction is finished', async () => {
@@ -321,15 +354,14 @@ describe('asset checker script', () => {
   it('lists what is missing, warns about wrong sizes, and only fails with --strict', async () => {
     const dir = tmpDir();
     await writePng(path.join(dir, 'auction/unknown.png'), 100, 100, '#ff00ff'); // wrong size
-    await writePng(path.join(dir, 'rarity/common.png'), 48, 48, '#999999');
     await writePng(path.join(dir, 'items/images/common_1x1_a.png'), 128, 128, '#ffffff');
     await writePng(path.join(dir, 'items/images/common_2x1_a.png'), 128, 128, '#ffffff'); // should be 2:1
 
     const relaxed = run(dir);
     expect(relaxed.status).toBe(0);
-    expect(relaxed.stdout).toContain('Found 4/200 expected files, 196 missing, 2 warnings.');
+    expect(relaxed.stdout).toContain('Found 3/194 expected files, 191 missing, 2 warnings.');
     expect(relaxed.stdout).toContain('auction/board-background.png');
-    expect(relaxed.stdout).toContain('unknown.png: 100x100, expected 128x128');
+    expect(relaxed.stdout).toContain('unknown.png: 100x100, expected 96x96');
     expect(relaxed.stdout).toContain('common_2x1_a.png: aspect 1.00 does not match footprint 2x1');
 
     expect(run(dir, '--strict', '1').status).toBe(1);

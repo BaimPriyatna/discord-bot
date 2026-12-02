@@ -1,4 +1,5 @@
 import { AUCTION_CONFIG } from './config.js';
+import { AUTHORED_ITEMS } from './items.js';
 
 export const RARITIES = Object.freeze(['common', 'uncommon', 'rare', 'epic', 'legendary', 'mythic']);
 
@@ -89,12 +90,15 @@ export function createPoolStats(pool, config) {
 
     const base = config.tiers[tier].rarityWeights;
     const scale = (w * h - refArea) / (maxArea - refArea);
+    const rarityMap = pool.bySize.get(sizeKey(w, h));
     const raw = RARITIES.map((rarity, i) => {
+      const defs = rarityMap?.get(rarity);
+      if (!defs || defs.length === 0) return 0;
       const bias = Math.exp(config.board.sizeRarityBias * scale * (i - 2.5) / 2.5);
       return (base[rarity] ?? 0) * bias;
     });
     const total = raw.reduce((s, x) => s + x, 0);
-    const normalized = raw.map(x => x / total);
+    const normalized = total > 0 ? raw.map(x => x / total) : raw.map(() => 0);
     weightCache.set(key, normalized);
     return normalized;
   }
@@ -107,7 +111,9 @@ export function createPoolStats(pool, config) {
     const rarityMap = pool.bySize.get(sizeKey(w, h));
     let total = 0;
     RARITIES.forEach((rarity, i) => {
+      if (p[i] <= 0) return;
       const defs = rarityMap.get(rarity);
+      if (!defs || defs.length === 0) return;
       const avg = defs.reduce((s, d) => s + d.value, 0) / defs.length;
       total += p[i] * avg;
     });
@@ -117,10 +123,73 @@ export function createPoolStats(pool, config) {
 
   /** Corrects the pool mean for boards rejected by the value band / max-share rules. */
   const calibration = tier => config.tiers[tier].valueCalibration ?? 1;
+  const bandMid = tier => {
+    const [min, max] = config.tiers[tier].valueBand;
+    return (min + max) / 2;
+  };
 
-  return { weights, mean, calibration };
+  return { weights, mean, calibration, bandMid };
 }
 
-export function createAuctionContext(config = AUCTION_CONFIG, pool = buildPlaceholderPool(config.grid.maxItemSide)) {
+export function buildItemPool(maxSide = AUCTION_CONFIG.grid.maxItemSide) {
+  const definitions = [];
+  const byId = new Map();
+  const bySize = new Map();
+
+  for (let w = 1; w <= maxSide; w++) {
+    for (let h = 1; h <= maxSide; h++) {
+      const rarityMap = new Map();
+      for (const rarity of RARITIES) rarityMap.set(rarity, []);
+      bySize.set(sizeKey(w, h), rarityMap);
+    }
+  }
+
+  for (const item of AUTHORED_ITEMS) {
+    if (item.width > maxSide || item.height > maxSide) continue;
+    const isAnimated = item.rarity === 'legendary' || item.rarity === 'mythic';
+    const def = Object.freeze({
+      id: item.id,
+      name: item.name,
+      image: `items/images/${item.id}.png`,
+      emoji: `items/emojis/${item.id}.png`,
+      ...(isAnimated ? { animatedEmoji: `items/emojis/${item.id}.gif` } : {}),
+      value: Math.round(RARITY_BASE_VALUE[item.rarity] * (item.factor ?? 1)),
+      rarity: item.rarity,
+      width: item.width,
+      height: item.height,
+      renderMode: 'image',
+    });
+    definitions.push(def);
+    byId.set(def.id, def);
+    bySize.get(sizeKey(item.width, item.height)).get(item.rarity).push(def);
+  }
+
+  for (let w = 1; w <= maxSide; w++) {
+    for (let h = 1; h <= maxSide; h++) {
+      for (const rarity of RARITIES) {
+        // Keep placeholder IDs in byId only so existing stash entries/tests still resolve;
+        // omit them from definitions and bySize so unauthored items never spawn on boards.
+        for (const { suffix, factor } of VARIANTS) {
+          const id = `${rarity}_${sizeKey(w, h)}_${suffix}`;
+          const def = Object.freeze({
+            id,
+            name: `${rarity[0].toUpperCase()}${rarity.slice(1)} Relic ${w}×${h}${suffix.toUpperCase()}`,
+            image: `items/images/${id}.png`,
+            value: Math.round(RARITY_BASE_VALUE[rarity] * factor),
+            rarity,
+            width: w,
+            height: h,
+            renderMode: 'image',
+          });
+          byId.set(id, def);
+        }
+      }
+    }
+  }
+
+  return { definitions, byId, bySize, maxSide };
+}
+
+export function createAuctionContext(config = AUCTION_CONFIG, pool = buildItemPool(config.grid.maxItemSide)) {
   return { config, pool, stats: createPoolStats(pool, config) };
 }

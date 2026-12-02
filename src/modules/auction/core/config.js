@@ -3,7 +3,7 @@
  * scripts/simulate-auction.js, not a final balance value.
  */
 export const AUCTION_CONFIG = {
-  grid: { columns: 10, rows: 8, cellSize: 128, maxItemSide: 4 },
+  grid: { columns: 12, rows: 10, cellSize: 96, maxItemSide: 4 },
 
   table: { seats: 6, joinWindowSeconds: 20, showBidderCount: false },
 
@@ -12,6 +12,7 @@ export const AUCTION_CONFIG = {
     maxItems: 30,
     maxAttempts: 2000,
     maxItemShare: 0.5,
+    emptyLeafFraction: [0.08, 0.20],
     // Big footprints lean toward higher rarity, small ones toward lower (pool composition only).
     sizeRarityBias: 1.0,
     biasReferenceArea: 4,
@@ -22,6 +23,8 @@ export const AUCTION_CONFIG = {
     revealCountdownSeconds: 10,
     biddingCountdownSeconds: 30,
     revealCumulative: [0.15, 0.30, 0.45, 0.60, 0.75],
+    revealWeights: { size: 55, rarity: 30, full: 15 },
+    mythicEarlyWeight: 0.25,
   },
 
   tiers: {
@@ -30,26 +33,30 @@ export const AUCTION_CONFIG = {
       valueCalibration: 0.912,
       openingBid: 50,
       minRaiseIncrement: 20,
-      rarityWeights: { common: 50, uncommon: 28, rare: 14, epic: 6, legendary: 1.7, mythic: 0.3 },
+      maxItemShare: 0.65,
+      mythicBoardChance: 0.15,
+      rarityWeights: { common: 50, uncommon: 28, rare: 14, epic: 6, legendary: 1.7, mythic: 3 },
     },
     silver: {
       valueBand: [800, 2400],
       valueCalibration: 0.98,
       openingBid: 150,
       minRaiseIncrement: 50,
-      rarityWeights: { common: 17, uncommon: 23, rare: 28, epic: 19, legendary: 10, mythic: 3 },
+      mythicBoardChance: 0.45,
+      rarityWeights: { common: 17, uncommon: 23, rare: 28, epic: 19, legendary: 10, mythic: 5 },
     },
     gold: {
       valueBand: [2400, 8000],
       valueCalibration: 1,
       openingBid: 500,
       minRaiseIncrement: 150,
-      rarityWeights: { common: 2, uncommon: 4, rare: 10, epic: 28, legendary: 36, mythic: 20 },
+      mythicBoardChance: 0.70,
+      rarityWeights: { common: 2, uncommon: 4, rare: 10, epic: 28, legendary: 42, mythic: 14 },
     },
   },
 
   earlyWin: {
-    multipliers: { 1: 1.8, 2: 1.3, 3: 1.15, 4: 1.07 },
+    multipliers: { 1: 2.0, 2: 1.5, 3: 1.3, 4: 1.1 },
     // Second-bid stand-in when bids are still low (fraction of public expected value).
     reserveFraction: 0.4,
     // Early win also needs top >= floorFraction * public expected value, so ending the auction
@@ -64,7 +71,7 @@ export const AUCTION_CONFIG = {
   stash: { sellRate: 1.0, pageSize: 20 },
 
   // Board image. Asset paths are relative to the asset directory (AUCTION_ASSET_DIR or ./assets).
-  render: { tileGap: 3, tagScale: 3, itemPadding: 8, badgeSize: 44 },
+  render: { tileGap: 2, tagScale: 3, itemPadding: 8, badgeSize: 44 },
 };
 
 function isPlainObject(v) {

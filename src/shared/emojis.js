@@ -55,6 +55,24 @@ export function getEmoji(name, fallback = '') {
   return emojiMap[name] ?? fallback;
 }
 
+export function getRarityEmoji(rarity) {
+  return rarity ? getEmoji(`rarity_${rarity}`, '') : '';
+}
+
+export function getItemEmoji(itemId) {
+  return itemId ? getEmoji(`item_${itemId}`, '') : '';
+}
+
+export function getTierEmoji(tier) {
+  return tier ? getEmoji(`tier_${tier}`, '') : '';
+}
+
+export function getBotEmoji(botId) {
+  if (!botId) return '';
+  const clean = botId.startsWith('bot:') ? botId.slice(4) : botId;
+  return getEmoji(`bot_${clean}`, '');
+}
+
 export function cardToEmojiName(card, { flip = false } = {}) {
   if (!card || card.length < 2) return null;
   const rawRank = card.slice(0, -1).toUpperCase();

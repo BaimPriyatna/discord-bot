@@ -1,0 +1,1635 @@
+From e09267a6c30cbe4b751a6b9154755a7ecb0e96d4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 30 Nov 2026 22:20:49 +0000
+Subject: [PATCH 4/4] Add auction board image renderer (phase 4)
+
+Canvas renderer (@napi-rs/canvas) in src/modules/auction/renderer/:
+- layout.js: pure geometry (10x8 board at 128px cells, 3px gaps, contain/cover fit)
+- assets.js: lazy cached loader for the asset directory (AUCTION_ASSET_DIR or
+  ./assets); a missing file resolves to null, warned once, and paths outside
+  the directory are refused
+- bitmap-font.js: built-in 5x7 pixel font for the item index tags, so no
+  system fonts are needed on the server
+- board-renderer.js: hidden tiles (unknown.png per cell), revealed tiles
+  (rarity-tinted panel, item art, separate rarity badge, rarity border),
+  gold border on items the Final Unveil swapped, procedural fallbacks for
+  every missing asset; re-renders only when the visual state changes
+  (hash of reveal state + swaps), bounded cache, disables itself and falls
+  back to the text board if the canvas module cannot load
+
+Discord layer: the notifier attaches board.png (embed image
+attachment://board.png) and edits with attachments: [] so the old image is
+replaced; the ASCII grid is only used as a fallback. A render failure never
+blocks the message update; cached images are dropped when an auction ends.
+
+Tooling: npm run preview:auction (render a sample board to a PNG),
+npm run check:auction-assets (missing files, wrong sizes/aspect ratios,
+--strict for CI). AUCTION-ASSETS.md documents the asset contract.
+Tests: tests/auction-renderer.test.js (17), including pixel checks.
+---
+ AUCTION-ASSETS.md                             |  57 +++
+ package-lock.json                             | 289 +++++++++++++--
+ package.json                                  |   3 +
+ scripts/check-auction-assets.js               |  99 +++++
+ scripts/preview-auction-board.js              |  55 +++
+ src/modules/auction/core/config.js            |   3 +
+ src/modules/auction/discord-notifier.js       |  26 +-
+ src/modules/auction/handler.js                |   5 +-
+ src/modules/auction/messages.js               |  36 +-
+ src/modules/auction/renderer/assets.js        |  48 +++
+ src/modules/auction/renderer/bitmap-font.js   |  62 ++++
+ .../auction/renderer/board-renderer.js        | 221 ++++++++++++
+ src/modules/auction/renderer/layout.js        |  39 ++
+ tests/auction-renderer.test.js                | 337 ++++++++++++++++++
+ 14 files changed, 1223 insertions(+), 57 deletions(-)
+ create mode 100644 AUCTION-ASSETS.md
+ create mode 100644 scripts/check-auction-assets.js
+ create mode 100644 scripts/preview-auction-board.js
+ create mode 100644 src/modules/auction/renderer/assets.js
+ create mode 100644 src/modules/auction/renderer/bitmap-font.js
+ create mode 100644 src/modules/auction/renderer/board-renderer.js
+ create mode 100644 src/modules/auction/renderer/layout.js
+ create mode 100644 tests/auction-renderer.test.js
+
+diff --git a/AUCTION-ASSETS.md b/AUCTION-ASSETS.md
+new file mode 100644
+index 0000000..3482dbb
+--- /dev/null
++++ b/AUCTION-ASSETS.md
+@@ -0,0 +1,57 @@
++# Auction Board Assets
++
++The auction board is rendered to a PNG (`board.png`) by `src/modules/auction/renderer/`.
++Assets are plain PNG files read from the **asset directory**:
++
++- default: `./assets` (git-ignored)
++- override: environment variable `AUCTION_ASSET_DIR`
++
++Missing or unreadable files never break the bot: the renderer draws a placeholder for each gap, so
++art can be added gradually. Assets are loaded once per process; **restart the bot after changing files**.
++
++## Files
++
++| Path | Size | Notes |
++|---|---|---|
++| `auction/board-background.png` | at least 1280 × 1024 | Scaled to cover the board. Only visible in the 3 px gaps between tiles, so keep it calm. |
++| `auction/unknown.png` | 128 × 128 | Tile for hidden items. Repeated once **per cell**, so a 3 × 2 item shows six tiles; it must tile cleanly. |
++| `rarity/<rarity>.png` | up to 128 px, square-ish | One badge per rarity: `common`, `uncommon`, `rare`, `epic`, `legendary`, `mythic`. Drawn at 44 px, bottom-right of the tile. |
++| `<item.image>` | see below | One per item definition. The path comes from the definition's `image` field. |
++
++### Item art
++
++- Path: whatever the item definition's `image` says. With the placeholder pool it is
++  `items/images/<id>.png`, e.g. `items/images/epic_2x2_a.png`. When the authored item table
++  replaces the placeholder pool, filenames follow its `image` values.
++- Aspect ratio **must match the footprint** (width : height). A 3 × 2 item is 3:2 (for example
++  384 × 256), a 2 × 3 item is 2:3. The art is fitted inside the tile (aspect kept, 8 px padding), so a
++  wrong ratio leaves empty margins.
++- Use a **transparent background**. The tile behind the art is tinted with the item's rarity colour.
++- Do **not** bake the rarity badge or any text into the art; the badge is a separate file.
++- Item art must not rely on the rarity colours (they are fixed in code, see `RARITY_COLORS`).
++- Footprints are rectangles with sides 1 to 4 (16 sizes: 1×1 … 4×4), landscape and portrait both
++  valid. Every size needs several items across at least two rarities (Luck swaps items within a
++  footprint).
++- Emoji items (`renderMode: "emoji"`) are always 1 × 1 and exactly 128 × 128 with a transparent
++  background. Their `image` points into `items/emojis/`.
++
++## Checking and previewing
++
++```bash
++# list missing files and wrong sizes/ratios (add --strict 1 to exit non-zero when anything is missing)
++npm run check:auction-assets -- --assets /path/to/assets
++
++# render a sample board with your assets (view the PNG afterwards)
++npm run preview:auction -- --assets /path/to/assets --tier gold --seed 3 --rounds 3 --out output/preview.png
++npm run preview:auction -- --assets /path/to/assets --tier gold --seed 3 --final 1 --out output/final.png
++```
++
++`--rounds N` reveals as if N rounds had started (0 = everything hidden); `--final 1` runs to the end,
++including the Final Unveil, where items swapped by Luck get a gold border.
++
++## What is drawn where
++
++- Hidden item: `unknown.png` per cell, dark border, a small index tag (top-left) matching the legend
++  in the embed.
++- Revealed item: rarity-tinted panel, item art, rarity badge, rarity-coloured border, index tag.
++- The index tag uses a built-in pixel font, so no system fonts are required on the server.
+diff --git a/package-lock.json b/package-lock.json
+index 53ead1b..3578de3 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -8,6 +8,7 @@
+       "name": "discord-bot",
+       "version": "1.0.0",
+       "dependencies": {
++        "@napi-rs/canvas": "^1.2.1",
+         "@pokertools/evaluator": "^2.1.2",
+         "better-sqlite3": "^13.2.0",
+         "discord.js": "^14.28.1",
+@@ -563,6 +564,255 @@
+       "dev": true,
+       "license": "MIT"
+     },
++    "node_modules/@napi-rs/canvas": {
++      "version": "1.2.1",
++      "resolved": "https://registry.npmjs.org/@napi-rs/canvas/-/canvas-1.2.1.tgz",
++      "integrity": "sha512-dTFJYKi4eE9Yr9FlLi7hN/Q+15VVmpnA1HrKkTzGQuWiVw5MWBL2reLXAaXUMENmzKxtlqYCtCp1NIeQqx+uEA==",
++      "license": "MIT",
++      "workspaces": [
++        "e2e/*"
++      ],
++      "engines": {
++        "node": ">= 10"
++      },
++      "funding": {
++        "type": "github",
++        "url": "https://github.com/sponsors/Brooooooklyn"
++      },
++      "optionalDependencies": {
++        "@napi-rs/canvas-android-arm64": "1.2.1",
++        "@napi-rs/canvas-darwin-arm64": "1.2.1",
++        "@napi-rs/canvas-darwin-x64": "1.2.1",
++        "@napi-rs/canvas-linux-arm-gnueabihf": "1.2.1",
++        "@napi-rs/canvas-linux-arm64-gnu": "1.2.1",
++        "@napi-rs/canvas-linux-arm64-musl": "1.2.1",
++        "@napi-rs/canvas-linux-riscv64-gnu": "1.2.1",
++        "@napi-rs/canvas-linux-x64-gnu": "1.2.1",
++        "@napi-rs/canvas-linux-x64-musl": "1.2.1",
++        "@napi-rs/canvas-win32-arm64-msvc": "1.2.1",
++        "@napi-rs/canvas-win32-x64-msvc": "1.2.1"
++      }
++    },
++    "node_modules/@napi-rs/canvas-android-arm64": {
++      "version": "1.2.1",
++      "resolved": "https://registry.npmjs.org/@napi-rs/canvas-android-arm64/-/canvas-android-arm64-1.2.1.tgz",
++      "integrity": "sha512-CtM+0Xieqc8jMyIm6sPLbnvDut4/BmSAP+HQnbbwPcw3ZG+bY1NhwndtpOzAPcNbIPyWuiShSF99/Ja7vYeXbw==",
++      "cpu": [
++        "arm64"
++      ],
++      "license": "MIT",
++      "optional": true,
++      "os": [
++        "android"
++      ],
++      "engines": {
++        "node": ">= 10"
++      },
++      "funding": {
++        "type": "github",
++        "url": "https://github.com/sponsors/Brooooooklyn"
++      }
++    },
++    "node_modules/@napi-rs/canvas-darwin-arm64": {
++      "version": "1.2.1",
++      "resolved": "https://registry.npmjs.org/@napi-rs/canvas-darwin-arm64/-/canvas-darwin-arm64-1.2.1.tgz",
++      "integrity": "sha512-DazlaWwTa1xIdROpA8e95ttU4yNedl6brXbqBm+upoQ/1WIpmDu4zwanYp6ftGIbrjMld/OjJK15kFrDPWLoEQ==",
++      "cpu": [
++        "arm64"
++      ],
++      "license": "MIT",
++      "optional": true,
++      "os": [
++        "darwin"
++      ],
++      "engines": {
++        "node": ">= 10"
++      },
++      "funding": {
++        "type": "github",
++        "url": "https://github.com/sponsors/Brooooooklyn"
++      }
++    },
++    "node_modules/@napi-rs/canvas-darwin-x64": {
++      "version": "1.2.1",
++      "resolved": "https://registry.npmjs.org/@napi-rs/canvas-darwin-x64/-/canvas-darwin-x64-1.2.1.tgz",
++      "integrity": "sha512-XU9zFjeRusfeP49/Dk4CNqvMzxOiBtrl6Qoyndp2Wxk0LhJxgiUhhSMGLIripipZZKfKJOo1h/k8FswMVk0PuA==",
++      "cpu": [
++        "x64"
++      ],
++      "license": "MIT",
++      "optional": true,
++      "os": [
++        "darwin"
++      ],
++      "engines": {
++        "node": ">= 10"
++      },
++      "funding": {
++        "type": "github",
++        "url": "https://github.com/sponsors/Brooooooklyn"
++      }
++    },
++    "node_modules/@napi-rs/canvas-linux-arm-gnueabihf": {
++      "version": "1.2.1",
++      "resolved": "https://registry.npmjs.org/@napi-rs/canvas-linux-arm-gnueabihf/-/canvas-linux-arm-gnueabihf-1.2.1.tgz",
++      "integrity": "sha512-24R1MI8ZcWSrqU5rD+hRelWsoExMc4Bo8vRbIIge4f5X97P4pvrPMIMV0e5szSyU9y5aF8gA+CCXwWWRwFthYg==",
++      "cpu": [
++        "arm"
++      ],
++      "license": "MIT",
++      "optional": true,
++      "os": [
++        "linux"
++      ],
++      "engines": {
++        "node": ">= 10"
++      },
++      "funding": {
++        "type": "github",
++        "url": "https://github.com/sponsors/Brooooooklyn"
++      }
++    },
++    "node_modules/@napi-rs/canvas-linux-arm64-gnu": {
++      "version": "1.2.1",
++      "resolved": "https://registry.npmjs.org/@napi-rs/canvas-linux-arm64-gnu/-/canvas-linux-arm64-gnu-1.2.1.tgz",
++      "integrity": "sha512-2pxxAlQ3wTYxqZnuqXhQbE4sTvLC1/dYkuPpudggCgvQXRb6KYm6K01UAL2kWqpkTqFmy6kHfIjLJ/86vQhOnQ==",
++      "cpu": [
++        "arm64"
++      ],
++      "license": "MIT",
++      "optional": true,
++      "os": [
++        "linux"
++      ],
++      "engines": {
++        "node": ">= 10"
++      },
++      "funding": {
++        "type": "github",
++        "url": "https://github.com/sponsors/Brooooooklyn"
++      }
++    },
++    "node_modules/@napi-rs/canvas-linux-arm64-musl": {
++      "version": "1.2.1",
++      "resolved": "https://registry.npmjs.org/@napi-rs/canvas-linux-arm64-musl/-/canvas-linux-arm64-musl-1.2.1.tgz",
++      "integrity": "sha512-+Ksk8ilbmbA4oMu+BfOL/WZMeDY0Z40TblthqS8Ssr6K7MFXh9707O1H3uJcVx3H7plXWsDuycGai20FBRO0sg==",
++      "cpu": [
++        "arm64"
++      ],
++      "license": "MIT",
++      "optional": true,
++      "os": [
++        "linux"
++      ],
++      "engines": {
++        "node": ">= 10"
++      },
++      "funding": {
++        "type": "github",
++        "url": "https://github.com/sponsors/Brooooooklyn"
++      }
++    },
++    "node_modules/@napi-rs/canvas-linux-riscv64-gnu": {
++      "version": "1.2.1",
++      "resolved": "https://registry.npmjs.org/@napi-rs/canvas-linux-riscv64-gnu/-/canvas-linux-riscv64-gnu-1.2.1.tgz",
++      "integrity": "sha512-B7Y0cljUn/kTmDiSJ7q94axEvQMJLoJZX8FDf8+JdvAkQiUR2tHnDomGIxtHsvXGmzf3UE736YdtvNLEfCDjdg==",
++      "cpu": [
++        "riscv64"
++      ],
++      "license": "MIT",
++      "optional": true,
++      "os": [
++        "linux"
++      ],
++      "engines": {
++        "node": ">= 10"
++      },
++      "funding": {
++        "type": "github",
++        "url": "https://github.com/sponsors/Brooooooklyn"
++      }
++    },
++    "node_modules/@napi-rs/canvas-linux-x64-gnu": {
++      "version": "1.2.1",
++      "resolved": "https://registry.npmjs.org/@napi-rs/canvas-linux-x64-gnu/-/canvas-linux-x64-gnu-1.2.1.tgz",
++      "integrity": "sha512-1/7y8Yx589PcQE8Xuvc0ZLRwEsjA1FonfV+ZWUS4s+pwI6Aa5i+VHUhAv+pR1692A+mIjuaH5FpH89+CFK0Nng==",
++      "cpu": [
++        "x64"
++      ],
++      "license": "MIT",
++      "optional": true,
++      "os": [
++        "linux"
++      ],
++      "engines": {
++        "node": ">= 10"
++      },
++      "funding": {
++        "type": "github",
++        "url": "https://github.com/sponsors/Brooooooklyn"
++      }
++    },
++    "node_modules/@napi-rs/canvas-linux-x64-musl": {
++      "version": "1.2.1",
++      "resolved": "https://registry.npmjs.org/@napi-rs/canvas-linux-x64-musl/-/canvas-linux-x64-musl-1.2.1.tgz",
++      "integrity": "sha512-fiO90vFdt9Kq3v+sPHSczzbpRi2CTMx6NQdfD31zfJFeouXVR8EeiGyHpXuV5wwE6ui7IQLmVTHq7Uz3V0xq/w==",
++      "cpu": [
++        "x64"
++      ],
++      "license": "MIT",
++      "optional": true,
++      "os": [
++        "linux"
++      ],
++      "engines": {
++        "node": ">= 10"
++      },
++      "funding": {
++        "type": "github",
++        "url": "https://github.com/sponsors/Brooooooklyn"
++      }
++    },
++    "node_modules/@napi-rs/canvas-win32-arm64-msvc": {
++      "version": "1.2.1",
++      "resolved": "https://registry.npmjs.org/@napi-rs/canvas-win32-arm64-msvc/-/canvas-win32-arm64-msvc-1.2.1.tgz",
++      "integrity": "sha512-COZrzxhGGpWwP+3xMtppDz3J7ycLKsIZfClKxAmJRZFR5sVmiujy+ShnMyzmQtzTzpFInxkzQ35maAxYjR88kA==",
++      "cpu": [
++        "arm64"
++      ],
++      "license": "MIT",
++      "optional": true,
++      "os": [
++        "win32"
++      ],
++      "engines": {
++        "node": ">= 10"
++      },
++      "funding": {
++        "type": "github",
++        "url": "https://github.com/sponsors/Brooooooklyn"
++      }
++    },
++    "node_modules/@napi-rs/canvas-win32-x64-msvc": {
++      "version": "1.2.1",
++      "resolved": "https://registry.npmjs.org/@napi-rs/canvas-win32-x64-msvc/-/canvas-win32-x64-msvc-1.2.1.tgz",
++      "integrity": "sha512-oPzPLrFlox/NAcqVVT8mHaXF0FsQ2XXX3nWy/l5yV/NksxBf9V/nnCes+O5fz+xzzwDNVjL5EOk7+siz5HmfCA==",
++      "cpu": [
++        "x64"
++      ],
++      "license": "MIT",
++      "optional": true,
++      "os": [
++        "win32"
++      ],
++      "engines": {
++        "node": ">= 10"
++      },
++      "funding": {
++        "type": "github",
++        "url": "https://github.com/sponsors/Brooooooklyn"
++      }
++    },
+     "node_modules/@pokertools/evaluator": {
+       "version": "2.1.2",
+       "resolved": "https://registry.npmjs.org/@pokertools/evaluator/-/evaluator-2.1.2.tgz",
+@@ -679,9 +929,6 @@
+         "arm"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -696,9 +943,6 @@
+         "arm"
+       ],
+       "dev": true,
+-      "libc": [
+-        "musl"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -713,9 +957,6 @@
+         "arm64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -730,9 +971,6 @@
+         "arm64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "musl"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -747,9 +985,6 @@
+         "loong64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -764,9 +999,6 @@
+         "loong64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "musl"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -781,9 +1013,6 @@
+         "ppc64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -798,9 +1027,6 @@
+         "ppc64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "musl"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -815,9 +1041,6 @@
+         "riscv64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -832,9 +1055,6 @@
+         "riscv64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "musl"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -849,9 +1069,6 @@
+         "s390x"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -866,9 +1083,6 @@
+         "x64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "glibc"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+@@ -883,9 +1097,6 @@
+         "x64"
+       ],
+       "dev": true,
+-      "libc": [
+-        "musl"
+-      ],
+       "license": "MIT",
+       "optional": true,
+       "os": [
+diff --git a/package.json b/package.json
+index 2d36efd..f45279c 100644
+--- a/package.json
++++ b/package.json
+@@ -8,12 +8,15 @@
+     "migrate:curse-luck": "node scripts/migrate-add-curse-luck.js",
+     "migrate:global-players": "node scripts/migrate-global-players.js",
+     "simulate:auction": "node scripts/simulate-auction.js",
++    "preview:auction": "node scripts/preview-auction-board.js",
++    "check:auction-assets": "node scripts/check-auction-assets.js",
+     "generate:cards": "node scripts/generate-cards.js",
+     "generate:emojis": "node scripts/generate-emojis.js",
+     "generate:buckshot-emojis": "node scripts/generate-buckshot-emojis.js",
+     "upload:emojis": "node scripts/upload-emojis.js"
+   },
+   "dependencies": {
++    "@napi-rs/canvas": "^1.2.1",
+     "@pokertools/evaluator": "^2.1.2",
+     "better-sqlite3": "^13.2.0",
+     "discord.js": "^14.28.1",
+diff --git a/scripts/check-auction-assets.js b/scripts/check-auction-assets.js
+new file mode 100644
+index 0000000..cd09900
+--- /dev/null
++++ b/scripts/check-auction-assets.js
+@@ -0,0 +1,99 @@
++/**
++ * Verify an asset folder against what the auction renderer expects.
++ *
++ *   node scripts/check-auction-assets.js                      # uses AUCTION_ASSET_DIR or ./assets
++ *   node scripts/check-auction-assets.js --assets /path/to/assets --strict 1
++ *
++ * Expected layout (paths come from AUCTION_CONFIG and the item definitions):
++ *   auction/board-background.png  >= grid size (1280x1024), scaled to cover
++ *   auction/unknown.png           128x128 tile for hidden items
++ *   rarity/<rarity>.png           small badge (<= 128px), one per rarity
++ *   <item.image>                  one per item definition; aspect ratio should match the footprint
++ *   emoji items (renderMode "emoji") must be 1x1 and 128x128
++ *
++ * Missing files do not break the bot (placeholders are drawn), but this lists every gap.
++ * Exit code is 1 with --strict when anything is missing.
++ */
++import fs from 'node:fs';
++import path from 'node:path';
++import { loadImage } from '@napi-rs/canvas';
++import { AUCTION_CONFIG } from '../src/modules/auction/core/config.js';
++import { RARITIES, buildPlaceholderPool } from '../src/modules/auction/core/pool.js';
++
++function parseArgs(argv) {
++  const out = { assets: process.env.AUCTION_ASSET_DIR ?? 'assets', strict: 0 };
++  for (let i = 0; i < argv.length; i += 2) {
++    const raw = argv[i + 1];
++    out[argv[i].replace(/^--/, '')] = Number.isNaN(Number(raw)) ? raw : Number(raw);
++  }
++  return out;
++}
++
++const args = parseArgs(process.argv.slice(2));
++const root = path.resolve(args.assets);
++const missing = [];
++const warnings = [];
++let ok = 0;
++
++async function inspect(rel, check) {
++  const full = path.join(root, rel);
++  if (!fs.existsSync(full)) {
++    missing.push(rel);
++    return;
++  }
++  try {
++    const img = await loadImage(full);
++    ok++;
++    const warning = check?.(img);
++    if (warning) warnings.push(`${rel}: ${warning}`);
++  } catch (err) {
++    missing.push(`${rel} (unreadable: ${err.message})`);
++  }
++}
++
++const { columns, rows, cellSize } = AUCTION_CONFIG.grid;
++
++await inspect('auction/board-background.png', img =>
++  img.width < columns * cellSize || img.height < rows * cellSize
++    ? `${img.width}x${img.height} is smaller than the board (${columns * cellSize}x${rows * cellSize})`
++    : null);
++
++await inspect('auction/unknown.png', img =>
++  img.width !== cellSize || img.height !== cellSize ? `${img.width}x${img.height}, expected ${cellSize}x${cellSize}` : null);
++
++for (const rarity of RARITIES) {
++  await inspect(`rarity/${rarity}.png`, img =>
++    Math.max(img.width, img.height) > 128 ? `${img.width}x${img.height} is larger than 128px for a badge` : null);
++}
++
++// NOTE: swap buildPlaceholderPool() for the authored item table once it exists.
++const pool = buildPlaceholderPool();
++for (const def of pool.definitions) {
++  await inspect(def.image, img => {
++    if (def.renderMode === 'emoji') {
++      return def.width === 1 && def.height === 1 && img.width === cellSize && img.height === cellSize
++        ? null
++        : `emoji items must be 1x1 and ${cellSize}x${cellSize} (got footprint ${def.width}x${def.height}, image ${img.width}x${img.height})`;
++    }
++    const expected = def.width / def.height;
++    const actual = img.width / img.height;
++    return Math.abs(actual - expected) / expected > 0.05
++      ? `aspect ${actual.toFixed(2)} does not match footprint ${def.width}x${def.height} (${expected.toFixed(2)})`
++      : null;
++  });
++}
++
++const total = ok + missing.length;
++console.log(`Asset directory: ${root}`);
++console.log(`Found ${ok}/${total} expected files, ${missing.length} missing, ${warnings.length} warnings.`);
++if (missing.length) {
++  console.log('\nMissing:');
++  for (const m of missing.slice(0, 30)) console.log(`  - ${m}`);
++  if (missing.length > 30) console.log(`  ... and ${missing.length - 30} more`);
++}
++if (warnings.length) {
++  console.log('\nWarnings:');
++  for (const w of warnings.slice(0, 30)) console.log(`  - ${w}`);
++  if (warnings.length > 30) console.log(`  ... and ${warnings.length - 30} more`);
++}
++if (args.strict && missing.length > 0) process.exit(1);
+diff --git a/scripts/preview-auction-board.js b/scripts/preview-auction-board.js
+new file mode 100644
+index 0000000..4654504
+--- /dev/null
++++ b/scripts/preview-auction-board.js
+@@ -0,0 +1,55 @@
++/**
++ * Render a sample auction board to a PNG for visual checks.
++ *
++ *   node scripts/preview-auction-board.js --tier gold --seed 3 --rounds 3 --out output/preview.png
++ *   node scripts/preview-auction-board.js --assets /path/to/assets --final 1
++ *
++ * --rounds N   reveal as if N rounds had started (0 = everything hidden)
++ * --final 1    run to settlement (Final Unveil, swapped items highlighted)
++ * --assets DIR asset directory (default: AUCTION_ASSET_DIR or ./assets); missing files use placeholders
++ */
++import fs from 'node:fs';
++import path from 'node:path';
++import { createAuctionContext } from '../src/modules/auction/core/pool.js';
++import { createRng } from '../src/modules/auction/core/rng.js';
++import {
++  createAuction, startRound, runBotBids, endBidding, resolveAuction, getPublicView,
++} from '../src/modules/auction/core/engine.js';
++import { createBoardRenderer } from '../src/modules/auction/renderer/board-renderer.js';
++
++function parseArgs(argv) {
++  const out = { tier: 'bronze', seed: 1, rounds: 3, final: 0, out: 'output/auction-preview.png' };
++  for (let i = 0; i < argv.length; i += 2) {
++    const raw = argv[i + 1];
++    out[argv[i].replace(/^--/, '')] = Number.isNaN(Number(raw)) ? raw : Number(raw);
++  }
++  return out;
++}
++
++const args = parseArgs(process.argv.slice(2));
++const ctx = createAuctionContext();
++const rng = createRng(`preview:${args.seed}`);
++const state = createAuction({
++  id: 'preview', tier: args.tier, ctx, rng,
++  humans: [{ id: 'you', name: 'You', luck: args.final ? 3 : 0, funds: 1e6 }],
++});
++
++for (let r = 1; r <= (args.final ? 5 : args.rounds); r++) {
++  startRound(ctx, state);
++  runBotBids(ctx, state, rng);
++  if (endBidding(ctx, state).done) break;
++}
++if (args.final) {
++  if (state.phase === 'bidding') endBidding(ctx, state);
++  resolveAuction(ctx, state, rng);
++}
++
++const renderer = createBoardRenderer({ ctx, ...(args.assets ? { assetDir: args.assets } : {}) });
++const view = { id: 'preview', auction: getPublicView(ctx, state, 'you') };
++const result = await renderer.render(view);
++if (!result) throw new Error('Renderer unavailable (is @napi-rs/canvas installed?)');
++
++fs.mkdirSync(path.dirname(args.out), { recursive: true });
++fs.writeFileSync(args.out, result.buffer);
++const revealed = view.auction.board.items.filter(i => i.revealed).length;
++console.log(`wrote ${args.out} (${result.buffer.length} bytes), ${revealed}/${view.auction.board.items.length} items revealed, assets: ${JSON.stringify(renderer.stats())}`);
+diff --git a/src/modules/auction/core/config.js b/src/modules/auction/core/config.js
+index d3d0a06..4f4106b 100644
+--- a/src/modules/auction/core/config.js
++++ b/src/modules/auction/core/config.js
+@@ -62,6 +62,9 @@ export const AUCTION_CONFIG = {
+   bots: { luckRange: [-3, 3], bankrollMultiple: [0.8, 1.6], noiseDecay: 0.6 },
+ 
+   stash: { sellRate: 1.0, pageSize: 20 },
++
++  // Board image. Asset paths are relative to the asset directory (AUCTION_ASSET_DIR or ./assets).
++  render: { tileGap: 3, tagScale: 3, itemPadding: 8, badgeSize: 44 },
+ };
+ 
+ function isPlainObject(v) {
+diff --git a/src/modules/auction/discord-notifier.js b/src/modules/auction/discord-notifier.js
+index ba6c7e6..fc75915 100644
+--- a/src/modules/auction/discord-notifier.js
++++ b/src/modules/auction/discord-notifier.js
+@@ -2,16 +2,30 @@ import { setMessageId } from './persistence.js';
+ import { buildPayload } from './messages.js';
+ 
+ const UNKNOWN_MESSAGE = 10008;
++const TERMINAL = new Set(['settled', 'cancelled']);
+ 
+ /**
+  * Keeps one public message per auction up to date by EDITING it (never spamming new ones).
+  * Edits for one auction are serialized. If the message was deleted, a replacement is posted and
+  * its id stored. The very first lobby message is created by the /auction reply itself, so a
+  * `lobby` event without a message id is ignored.
++ *
++ * With a `boardRenderer` the board is attached as board.png (the renderer only redraws when the
++ * visual state changed); if rendering fails or is unavailable the text board is used instead.
+  */
+-export function createDiscordNotifier({ client, db, getRunner }) {
++export function createDiscordNotifier({ client, db, getRunner, boardRenderer = null }) {
+   const chains = new Map();
+ 
++  async function renderImage(view) {
++    if (!boardRenderer || view.kind !== 'auction' || view.status === 'cancelled') return null;
++    try {
++      return await boardRenderer.render(view);
++    } catch (err) {
++      console.error(`[auction] board render failed for ${view.id}, using the text board:`, err);
++      return null;
++    }
++  }
++
+   async function render(id, event) {
+     const view = getRunner().getView(id, null);
+     if (!view) return;
+@@ -20,11 +34,12 @@ export function createDiscordNotifier({ client, db, getRunner }) {
+     const channel = await client.channels.fetch(view.channelId).catch(() => null);
+     if (!channel || !channel.messages) return;
+ 
+-    const payload = buildPayload(view);
++    const payload = buildPayload(view, { boardImage: await renderImage(view) });
+ 
+     if (view.messageId) {
+       try {
+-        await channel.messages.edit(view.messageId, payload);
++        // `attachments: []` replaces the previous board.png instead of piling attachments up
++        await channel.messages.edit(view.messageId, { ...payload, attachments: [] });
+         return;
+       } catch (err) {
+         if (err?.code !== UNKNOWN_MESSAGE) throw err;
+@@ -40,7 +55,10 @@ export function createDiscordNotifier({ client, db, getRunner }) {
+       const previous = chains.get(id) ?? Promise.resolve();
+       const next = previous
+         .then(() => render(id, event))
+-        .catch(err => console.error(`[auction] could not update message for ${id}:`, err));
++        .catch(err => console.error(`[auction] could not update message for ${id}:`, err))
++        .finally(() => {
++          if (boardRenderer && TERMINAL.has(getRunner().getView(id, null)?.status)) boardRenderer.forget(id);
++        });
+       chains.set(id, next);
+       return next;
+     },
+diff --git a/src/modules/auction/handler.js b/src/modules/auction/handler.js
+index ad1ccc9..b926edd 100644
+--- a/src/modules/auction/handler.js
++++ b/src/modules/auction/handler.js
+@@ -5,6 +5,7 @@ import { AUCTION_CONFIG } from './core/config.js';
+ import { createAuctionContext } from './core/pool.js';
+ import { createAuctionRunner } from './runner.js';
+ import { createDiscordNotifier } from './discord-notifier.js';
++import { createBoardRenderer } from './renderer/board-renderer.js';
+ import { buildPayload } from './messages.js';
+ import { setMessageId } from './persistence.js';
+ import { parseWholeNumber } from '../../shared/numbers.js';
+@@ -39,7 +40,9 @@ export function __setRunner(instance) {
+ function ensureRunner(client, db) {
+   if (!runner) {
+     const ctx = createAuctionContext();
+-    const notifier = createDiscordNotifier({ client, db, getRunner: () => runner });
++    const notifier = createDiscordNotifier({
++      client, db, getRunner: () => runner, boardRenderer: createBoardRenderer({ ctx }),
++    });
+     runner = createAuctionRunner({ db, ctx, notifier });
+   }
+   return runner;
+diff --git a/src/modules/auction/messages.js b/src/modules/auction/messages.js
+index d0e9082..4d8a11d 100644
+--- a/src/modules/auction/messages.js
++++ b/src/modules/auction/messages.js
+@@ -1,4 +1,4 @@
+-import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle } from 'discord.js';
++import { EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, AttachmentBuilder } from 'discord.js';
+ import { BOT_ROSTER } from './core/bots.js';
+ import { renderBoardGrid, renderLegend } from './text-board.js';
+ 
+@@ -21,8 +21,17 @@ function buttons(...defs) {
+   );
+ }
+ 
+-function boardBlock(board) {
+-  return `\`\`\`\n${renderBoardGrid(board)}\n\`\`\`\n\`\`\`\n${renderLegend(board)}\n\`\`\``;
++/** With a rendered image only the legend is text; without one the ASCII grid is the fallback. */
++function boardBlock(board, withImage) {
++  const legend = `\`\`\`\n${renderLegend(board)}\n\`\`\``;
++  return withImage ? legend : `\`\`\`\n${renderBoardGrid(board)}\n\`\`\`\n${legend}`;
++}
++
++/** Attach the rendered board (as board.png) and point the embed image at it. */
++function withBoardImage(payload, embed, boardImage) {
++  if (!boardImage) return payload;
++  embed.setImage('attachment://board.png');
++  return { ...payload, files: [new AttachmentBuilder(boardImage.buffer, { name: 'board.png' })] };
+ }
+ 
+ export function buildLobbyPayload(view) {
+@@ -50,7 +59,7 @@ export function buildLobbyPayload(view) {
+   };
+ }
+ 
+-export function buildActivePayload(view) {
++export function buildActivePayload(view, { boardImage = null } = {}) {
+   const { auction: a, tierConfig: t } = view;
+   const bidding = view.stage === 'bidding';
+   const hidden = a.board.items.filter(i => !i.revealed).length;
+@@ -62,7 +71,7 @@ export function buildActivePayload(view) {
+   const embed = new EmbedBuilder()
+     .setColor(COLORS.active)
+     .setTitle(`Auction · ${cap(view.tier)} Room`)
+-    .setDescription(`${header}\n${boardBlock(a.board)}`)
++    .setDescription(`${header}\n${boardBlock(a.board, Boolean(boardImage))}`)
+     .addFields(
+       { name: 'Revealed value', value: `\`${num(a.revealedValue)}\``, inline: true },
+       { name: 'Still hidden', value: `\`${hidden}\` items`, inline: true },
+@@ -71,16 +80,16 @@ export function buildActivePayload(view) {
+     )
+     .setFooter({ text: 'Bids stay hidden until the auction ends. Items still hidden at the end are unveiled after bidding.' });
+ 
+-  return {
++  return withBoardImage({
+     embeds: [embed],
+     components: [buttons(
+       { id: `auction:bid:${view.id}`, label: 'Place Bid', style: ButtonStyle.Primary, disabled: !bidding },
+       { id: `auction:mine:${view.id}`, label: 'My Status' },
+     )],
+-  };
++  }, embed, boardImage);
+ }
+ 
+-export function buildSettledPayload(view) {
++export function buildSettledPayload(view, { boardImage = null } = {}) {
+   const { auction: a } = view;
+   const r = a.result;
+   const winnerSeat = r.winner ? a.seats.find(s => s.id === r.winner.seatId) : null;
+@@ -121,10 +130,10 @@ export function buildSettledPayload(view) {
+   const embed = new EmbedBuilder()
+     .setColor(COLORS.settled)
+     .setTitle(`Auction settled · ${cap(view.tier)} Room`)
+-    .setDescription(`${outcome}\n${ended}\n${boardBlock(a.board)}`)
++    .setDescription(`${outcome}\n${ended}\n${boardBlock(a.board, Boolean(boardImage))}`)
+     .addFields(fields);
+ 
+-  return { embeds: [embed], components: [] };
++  return withBoardImage({ embeds: [embed], components: [] }, embed, boardImage);
+ }
+ 
+ export function buildCancelledPayload(view) {
+@@ -135,9 +144,10 @@ export function buildCancelledPayload(view) {
+   return { embeds: [embed], components: [] };
+ }
+ 
+-export function buildPayload(view) {
++/** `boardImage` = { buffer } from the board renderer; omit it to get the text board. */
++export function buildPayload(view, options = {}) {
+   if (view.status === 'cancelled') return buildCancelledPayload(view);
+   if (view.kind === 'lobby') return buildLobbyPayload(view);
+-  if (view.status === 'settled') return buildSettledPayload(view);
+-  return buildActivePayload(view);
++  if (view.status === 'settled') return buildSettledPayload(view, options);
++  return buildActivePayload(view, options);
+ }
+diff --git a/src/modules/auction/renderer/assets.js b/src/modules/auction/renderer/assets.js
+new file mode 100644
+index 0000000..6b36dd3
+--- /dev/null
++++ b/src/modules/auction/renderer/assets.js
+@@ -0,0 +1,48 @@
++import path from 'node:path';
++
++/**
++ * Lazy, cached image loader for the auction assets.
++ *
++ *   auction/board-background.png   any size, scaled to cover the board
++ *   auction/unknown.png            tile for hidden items, 128x128, repeated per cell
++ *   items/images/<itemId>.png      item art (path comes from the item definition's `image`)
++ *   items/emojis/<itemId>.png      1x1 items rendered as emoji (128x128, transparent)
++ *   rarity/<rarity>.png            rarity badge, drawn separately from the item art
++ *
++ * A missing or unreadable file never throws: it resolves to null (warned once) and the renderer
++ * falls back to a procedural drawing, so the board works before the art exists.
++ */
++export function createAssetStore({ assetDir, loadImage, logger = console }) {
++  const cache = new Map();
++  const root = path.resolve(assetDir);
++
++  async function load(relPath) {
++    if (cache.has(relPath)) return cache.get(relPath);
++
++    let image = null;
++    const full = path.resolve(root, relPath);
++    if (full === root || !full.startsWith(root + path.sep)) {
++      logger.warn(`[auction] ignoring asset path outside the asset directory: ${relPath}`);
++    } else {
++      try {
++        image = await loadImage(full);
++      } catch {
++        logger.warn(`[auction] asset not available, using a placeholder: ${relPath}`);
++      }
++    }
++    cache.set(relPath, image);
++    return image;
++  }
++
++  return {
++    background: () => load('auction/board-background.png'),
++    unknown: () => load('auction/unknown.png'),
++    item: definition => (definition?.image ? load(definition.image) : Promise.resolve(null)),
++    rarity: rarity => load(`rarity/${rarity}.png`),
++    /** How many assets resolved to a real image vs. a placeholder (for diagnostics). */
++    stats() {
++      const values = [...cache.values()];
++      return { loaded: values.filter(Boolean).length, missing: values.filter(v => !v).length };
++    },
++  };
++}
+diff --git a/src/modules/auction/renderer/bitmap-font.js b/src/modules/auction/renderer/bitmap-font.js
+new file mode 100644
+index 0000000..c86fa8c
+--- /dev/null
++++ b/src/modules/auction/renderer/bitmap-font.js
+@@ -0,0 +1,62 @@
++/**
++ * Tiny built-in 5x7 pixel font (0-9, A-Z, ?) so the board image never depends on system fonts,
++ * which servers (and Termux) may not have. Each glyph is 7 rows of 5 columns, '#' = lit pixel.
++ */
++export const GLYPH_WIDTH = 5;
++export const GLYPH_HEIGHT = 7;
++
++const G = {
++  '0': ['.###.', '#...#', '#..##', '#.#.#', '##..#', '#...#', '.###.'],
++  '1': ['..#..', '.##..', '..#..', '..#..', '..#..', '..#..', '.###.'],
++  '2': ['.###.', '#...#', '....#', '...#.', '..#..', '.#...', '#####'],
++  '3': ['#####', '...#.', '..#..', '...#.', '....#', '#...#', '.###.'],
++  '4': ['...#.', '..##.', '.#.#.', '#..#.', '#####', '...#.', '...#.'],
++  '5': ['#####', '#....', '####.', '....#', '....#', '#...#', '.###.'],
++  '6': ['..##.', '.#...', '#....', '####.', '#...#', '#...#', '.###.'],
++  '7': ['#####', '....#', '...#.', '..#..', '.#...', '.#...', '.#...'],
++  '8': ['.###.', '#...#', '#...#', '.###.', '#...#', '#...#', '.###.'],
++  '9': ['.###.', '#...#', '#...#', '.####', '....#', '...#.', '.##..'],
++  A: ['.###.', '#...#', '#...#', '#####', '#...#', '#...#', '#...#'],
++  B: ['####.', '#...#', '#...#', '####.', '#...#', '#...#', '####.'],
++  C: ['.###.', '#...#', '#....', '#....', '#....', '#...#', '.###.'],
++  D: ['####.', '#...#', '#...#', '#...#', '#...#', '#...#', '####.'],
++  E: ['#####', '#....', '#....', '####.', '#....', '#....', '#####'],
++  F: ['#####', '#....', '#....', '####.', '#....', '#....', '#....'],
++  G: ['.###.', '#...#', '#....', '#.###', '#...#', '#...#', '.###.'],
++  H: ['#...#', '#...#', '#...#', '#####', '#...#', '#...#', '#...#'],
++  I: ['.###.', '..#..', '..#..', '..#..', '..#..', '..#..', '.###.'],
++  J: ['..###', '...#.', '...#.', '...#.', '...#.', '#..#.', '.##..'],
++  K: ['#...#', '#..#.', '#.#..', '##...', '#.#..', '#..#.', '#...#'],
++  L: ['#....', '#....', '#....', '#....', '#....', '#....', '#####'],
++  M: ['#...#', '##.##', '#.#.#', '#.#.#', '#...#', '#...#', '#...#'],
++  N: ['#...#', '#...#', '##..#', '#.#.#', '#..##', '#...#', '#...#'],
++  O: ['.###.', '#...#', '#...#', '#...#', '#...#', '#...#', '.###.'],
++  P: ['####.', '#...#', '#...#', '####.', '#....', '#....', '#....'],
++  Q: ['.###.', '#...#', '#...#', '#...#', '#.#.#', '#..#.', '.##.#'],
++  R: ['####.', '#...#', '#...#', '####.', '#.#..', '#..#.', '#...#'],
++  S: ['.####', '#....', '#....', '.###.', '....#', '....#', '####.'],
++  T: ['#####', '..#..', '..#..', '..#..', '..#..', '..#..', '..#..'],
++  U: ['#...#', '#...#', '#...#', '#...#', '#...#', '#...#', '.###.'],
++  V: ['#...#', '#...#', '#...#', '#...#', '#...#', '.#.#.', '..#..'],
++  W: ['#...#', '#...#', '#...#', '#.#.#', '#.#.#', '##.##', '#...#'],
++  X: ['#...#', '#...#', '.#.#.', '..#..', '.#.#.', '#...#', '#...#'],
++  Y: ['#...#', '#...#', '.#.#.', '..#..', '..#..', '..#..', '..#..'],
++  Z: ['#####', '....#', '...#.', '..#..', '.#...', '#....', '#####'],
++  '?': ['.###.', '#...#', '....#', '...#.', '..#..', '.....', '..#..'],
++};
++
++export const FONT_GLYPHS = Object.freeze(G);
++
++export const glyphFor = ch => G[ch] ?? G['?'];
++
++/** Width/height in pixels of one glyph at `scale`. */
++export const symbolSize = scale => ({ w: GLYPH_WIDTH * scale, h: GLYPH_HEIGHT * scale });
++
++export function drawSymbol(g, ch, x, y, scale, color) {
++  g.fillStyle = color;
++  glyphFor(ch).forEach((row, r) => {
++    for (let c = 0; c < GLYPH_WIDTH; c++) {
++      if (row[c] === '#') g.fillRect(x + c * scale, y + r * scale, scale, scale);
++    }
++  });
++}
+diff --git a/src/modules/auction/renderer/board-renderer.js b/src/modules/auction/renderer/board-renderer.js
+new file mode 100644
+index 0000000..a584e3d
+--- /dev/null
++++ b/src/modules/auction/renderer/board-renderer.js
+@@ -0,0 +1,221 @@
++import { createHash } from 'node:crypto';
++import path from 'node:path';
++import { createAssetStore } from './assets.js';
++import { drawSymbol, symbolSize } from './bitmap-font.js';
++import { boardPixelSize, computeLayout, containFit, coverFit } from './layout.js';
++import { itemSymbol } from '../text-board.js';
++
++export const RARITY_COLORS = Object.freeze({
++  common: '#9aa0a6',
++  uncommon: '#43a047',
++  rare: '#1e88e5',
++  epic: '#8e24aa',
++  legendary: '#fb8c00',
++  mythic: '#e91e63',
++});
++
++const COLORS = {
++  background: '#12151c',
++  gridLine: '#1b2029',
++  hiddenFill: '#1f2430',
++  hiddenMark: '#3b4252',
++  hiddenBorder: '#2b303b',
++  tag: 'rgba(0, 0, 0, 0.72)',
++  tagText: '#ffffff',
++  swap: '#ffd54f',
++  panelBase: '#101418',
++};
++
++/** Mix a #rrggbb colour toward `base` (0 = colour, 1 = base). */
++export function tint(hex, base, amount) {
++  const parse = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
++  const [r1, g1, b1] = parse(hex);
++  const [r2, g2, b2] = parse(base);
++  const mix = (a, b) => Math.round(a + (b - a) * amount);
++  return `rgb(${mix(r1, r2)}, ${mix(g1, g2)}, ${mix(b1, b2)})`;
++}
++
++function drawBackground(g, width, height, cellSize, image) {
++  if (image) {
++    const r = coverFit(image.width, image.height, { x: 0, y: 0, w: width, h: height });
++    g.drawImage(image, r.x, r.y, r.w, r.h);
++    return;
++  }
++  g.fillStyle = COLORS.background;
++  g.fillRect(0, 0, width, height);
++  g.strokeStyle = COLORS.gridLine;
++  g.lineWidth = 1;
++  for (let x = 0; x <= width; x += cellSize) {
++    g.beginPath(); g.moveTo(x + 0.5, 0); g.lineTo(x + 0.5, height); g.stroke();
++  }
++  for (let y = 0; y <= height; y += cellSize) {
++    g.beginPath(); g.moveTo(0, y + 0.5); g.lineTo(width, y + 0.5); g.stroke();
++  }
++}
++
++function drawHiddenTile(g, tile, unknownImage, cellSize) {
++  const { rect, inner } = tile;
++  if (unknownImage) {
++    g.save();
++    g.beginPath();
++    g.rect(inner.x, inner.y, inner.w, inner.h);
++    g.clip();
++    for (let cy = 0; cy < tile.cells.h; cy++) {
++      for (let cx = 0; cx < tile.cells.w; cx++) {
++        g.drawImage(unknownImage, rect.x + cx * cellSize, rect.y + cy * cellSize, cellSize, cellSize);
++      }
++    }
++    g.restore();
++    return;
++  }
++  g.fillStyle = COLORS.hiddenFill;
++  g.fillRect(inner.x, inner.y, inner.w, inner.h);
++  const scale = Math.max(4, Math.min(10, Math.floor(Math.min(inner.w, inner.h) / 14)));
++  const { w, h } = symbolSize(scale);
++  drawSymbol(g, '?', inner.x + (inner.w - w) / 2, inner.y + (inner.h - h) / 2, scale, COLORS.hiddenMark);
++}
++
++function drawRevealedTile(g, tile, artImage, badgeImage, symbol, config) {
++  const { inner } = tile;
++  const color = RARITY_COLORS[tile.item.rarity] ?? RARITY_COLORS.common;
++  g.fillStyle = tint(color, COLORS.panelBase, 0.78);
++  g.fillRect(inner.x, inner.y, inner.w, inner.h);
++
++  const pad = config.render.itemPadding;
++  const box = { x: inner.x + pad, y: inner.y + pad, w: inner.w - 2 * pad, h: inner.h - 2 * pad };
++  if (artImage) {
++    const r = containFit(artImage.width, artImage.height, box);
++    g.drawImage(artImage, r.x, r.y, r.w, r.h);
++  } else {
++    const scale = Math.max(5, Math.min(14, Math.floor(Math.min(box.w, box.h) / 9)));
++    const { w, h } = symbolSize(scale);
++    drawSymbol(g, symbol, box.x + (box.w - w) / 2, box.y + (box.h - h) / 2, scale, color);
++  }
++
++  const size = Math.min(config.render.badgeSize, Math.floor(Math.min(inner.w, inner.h) / 2));
++  const bx = inner.x + inner.w - size - 4;
++  const by = inner.y + inner.h - size - 4;
++  if (badgeImage) {
++    g.drawImage(badgeImage, bx, by, size, size);
++  } else {
++    g.fillStyle = color;
++    g.beginPath();
++    g.arc(bx + size / 2, by + size / 2, size / 2.6, 0, Math.PI * 2);
++    g.fill();
++  }
++}
++
++function drawBorder(g, tile, swapped) {
++  const { inner } = tile;
++  const color = tile.revealed ? (RARITY_COLORS[tile.item.rarity] ?? RARITY_COLORS.common) : COLORS.hiddenBorder;
++  g.lineWidth = swapped ? 6 : 3;
++  g.strokeStyle = swapped ? COLORS.swap : color;
++  const half = g.lineWidth / 2;
++  g.strokeRect(inner.x + half, inner.y + half, inner.w - g.lineWidth, inner.h - g.lineWidth);
++}
++
++function drawTag(g, tile, symbol, scale) {
++  const { w, h } = symbolSize(scale);
++  const margin = 6;
++  g.fillStyle = COLORS.tag;
++  g.fillRect(tile.inner.x + 4, tile.inner.y + 4, w + margin * 2, h + margin * 2);
++  drawSymbol(g, symbol, tile.inner.x + 4 + margin, tile.inner.y + 4 + margin, scale, COLORS.tagText);
++}
++
++/**
++ * Renders the auction board to PNG. Re-renders only when the visual state changes (items revealed,
++ * final unveil, swaps); a render with an unchanged state returns the cached image. If the canvas
++ * module cannot be loaded the renderer disables itself and `render()` returns null, so callers
++ * fall back to the text board.
++ */
++export function createBoardRenderer({
++  ctx,
++  assetDir = process.env.AUCTION_ASSET_DIR ?? path.resolve('assets'),
++  loadCanvas = () => import('@napi-rs/canvas'),
++  logger = console,
++  maxCached = 20,
++}) {
++  const { config, pool } = ctx;
++  const cache = new Map();
++  let lib = null;
++  let store = null;
++  let disabled = false;
++
++  async function ensureLib() {
++    if (disabled) return null;
++    if (!lib) {
++      try {
++        lib = await loadCanvas();
++        store = createAssetStore({ assetDir, loadImage: lib.loadImage, logger });
++      } catch (err) {
++        disabled = true;
++        logger.warn(`[auction] canvas renderer unavailable, falling back to the text board: ${err.message}`);
++        return null;
++      }
++    }
++    return lib;
++  }
++
++  function visualHash(view) {
++    const { board, result } = view.auction;
++    return createHash('sha1')
++      .update(JSON.stringify([
++        config.grid.cellSize,
++        board.cols, board.rows,
++        board.items.map(i => [i.idx, i.x, i.y, i.w, i.h, i.revealed ? i.item.id : null]),
++        (result?.swaps ?? []).map(s => s.idx),
++      ]))
++      .digest('hex');
++  }
++
++  async function draw(view) {
++    const { board, result } = view.auction;
++    const cellSize = config.grid.cellSize;
++    const { width, height } = boardPixelSize(board, cellSize);
++    const canvas = lib.createCanvas(width, height);
++    const g = canvas.getContext('2d');
++    const swapped = new Set((result?.swaps ?? []).map(s => s.idx));
++
++    drawBackground(g, width, height, cellSize, await store.background());
++    const unknown = await store.unknown();
++
++    for (const tile of computeLayout(board, { cellSize, gap: config.render.tileGap })) {
++      const symbol = itemSymbol(tile.idx);
++      if (tile.revealed) {
++        const [art, badge] = await Promise.all([
++          store.item(pool.byId.get(tile.item.id)),
++          store.rarity(tile.item.rarity),
++        ]);
++        drawRevealedTile(g, tile, art, badge, symbol, config);
++      } else {
++        drawHiddenTile(g, tile, unknown, cellSize);
++      }
++      drawBorder(g, tile, swapped.has(tile.idx));
++      drawTag(g, tile, symbol, config.render.tagScale);
++    }
++    return canvas.encode('png');
++  }
++
++  /** @returns {Promise<{ buffer: Buffer, hash: string, cached: boolean } | null>} */
++  async function render(view) {
++    if (!view?.auction?.board) return null;
++    if (!(await ensureLib())) return null;
++
++    const hash = visualHash(view);
++    const hit = cache.get(view.id);
++    if (hit && hit.hash === hash) return { ...hit, cached: true };
++
++    const buffer = await draw(view);
++    const entry = { buffer, hash };
++    cache.delete(view.id);
++    cache.set(view.id, entry);
++    if (cache.size > maxCached) cache.delete(cache.keys().next().value);
++    return { ...entry, cached: false };
++  }
++
++  return {
++    render,
++    forget: auctionId => cache.delete(auctionId),
++    stats: () => (store ? store.stats() : { loaded: 0, missing: 0 }),
++  };
++}
+diff --git a/src/modules/auction/renderer/layout.js b/src/modules/auction/renderer/layout.js
+new file mode 100644
+index 0000000..ecd952e
+--- /dev/null
++++ b/src/modules/auction/renderer/layout.js
+@@ -0,0 +1,39 @@
++/** Pure geometry for the board image (no canvas involved). */
++
++export function boardPixelSize(board, cellSize) {
++  return { width: board.cols * cellSize, height: board.rows * cellSize };
++}
++
++/**
++ * Pixel rectangles for every item: `rect` is the full footprint, `inner` is inset by `gap` so
++ * neighbouring items are visibly separated.
++ */
++export function computeLayout(board, { cellSize, gap }) {
++  return board.items.map(it => {
++    const rect = { x: it.x * cellSize, y: it.y * cellSize, w: it.w * cellSize, h: it.h * cellSize };
++    return {
++      idx: it.idx,
++      revealed: it.revealed,
++      item: it.item ?? null,
++      cells: { w: it.w, h: it.h },
++      rect,
++      inner: { x: rect.x + gap, y: rect.y + gap, w: rect.w - 2 * gap, h: rect.h - 2 * gap },
++    };
++  });
++}
++
++/** Largest rectangle with the source aspect ratio that fits inside `box`, centered. */
++export function containFit(srcW, srcH, box) {
++  const scale = Math.min(box.w / srcW, box.h / srcH);
++  const w = srcW * scale;
++  const h = srcH * scale;
++  return { x: box.x + (box.w - w) / 2, y: box.y + (box.h - h) / 2, w, h };
++}
++
++/** Smallest rectangle with the source aspect ratio that covers `box` (crop overflow). */
++export function coverFit(srcW, srcH, box) {
++  const scale = Math.max(box.w / srcW, box.h / srcH);
++  const w = srcW * scale;
++  const h = srcH * scale;
++  return { x: box.x + (box.w - w) / 2, y: box.y + (box.h - h) / 2, w, h };
++}
+diff --git a/tests/auction-renderer.test.js b/tests/auction-renderer.test.js
+new file mode 100644
+index 0000000..e726133
+--- /dev/null
++++ b/tests/auction-renderer.test.js
+@@ -0,0 +1,337 @@
++import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from 'vitest';
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import { spawnSync } from 'node:child_process';
++import { createCanvas, loadImage } from '@napi-rs/canvas';
++import { openDatabase } from '../src/shared/database.js';
++import { getOrCreateUser } from '../src/shared/transactions.js';
++import { createAuctionContext } from '../src/modules/auction/core/pool.js';
++import { createRng } from '../src/modules/auction/core/rng.js';
++import { createAuction, startRound, runBotBids, endBidding, getPublicView } from '../src/modules/auction/core/engine.js';
++import { createAuctionRunner } from '../src/modules/auction/runner.js';
++import { generateBoard } from '../src/modules/auction/core/board.js';
++import { FONT_GLYPHS, GLYPH_HEIGHT, GLYPH_WIDTH, glyphFor } from '../src/modules/auction/renderer/bitmap-font.js';
++import { boardPixelSize, computeLayout, containFit, coverFit } from '../src/modules/auction/renderer/layout.js';
++import { createAssetStore } from '../src/modules/auction/renderer/assets.js';
++import { createBoardRenderer, tint } from '../src/modules/auction/renderer/board-renderer.js';
++import { itemSymbol } from '../src/modules/auction/text-board.js';
++import { buildPayload } from '../src/modules/auction/messages.js';
++import { createDiscordNotifier } from '../src/modules/auction/discord-notifier.js';
++
++const ctx = createAuctionContext();
++const quiet = { warn: vi.fn() };
++const tmpDirs = [];
++
++function tmpDir() {
++  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'auction-assets-'));
++  tmpDirs.push(dir);
++  return dir;
++}
++
++async function writePng(file, width, height, color) {
++  const canvas = createCanvas(width, height);
++  const g = canvas.getContext('2d');
++  g.fillStyle = color;
++  g.fillRect(0, 0, width, height);
++  fs.mkdirSync(path.dirname(file), { recursive: true });
++  fs.writeFileSync(file, await canvas.encode('png'));
++}
++
++async function pixelAt(buffer, x, y) {
++  const img = await loadImage(buffer);
++  const canvas = createCanvas(img.width, img.height);
++  const g = canvas.getContext('2d');
++  g.drawImage(img, 0, 0);
++  const [r, gg, b] = g.getImageData(x, y, 1, 1).data;
++  return [r, gg, b];
++}
++
++/** A running auction's public view with some rounds revealed (no Discord, no database). */
++function auctionView(seed = 'render', rounds = 3, id = 'view-1') {
++  const rng = createRng(seed);
++  const state = createAuction({
++    id, tier: 'gold', ctx, rng, humans: [{ id: 'you', name: 'You', luck: 0, funds: 1e6 }],
++  });
++  for (let r = 1; r <= rounds; r++) {
++    startRound(ctx, state);
++    runBotBids(ctx, state, rng);
++    if (endBidding(ctx, state).done) break;
++  }
++  return { id, kind: 'auction', status: 'active', auction: getPublicView(ctx, state, 'you') };
++}
++
++afterAll(() => {
++  for (const dir of tmpDirs) fs.rmSync(dir, { recursive: true, force: true });
++});
++
++describe('layout', () => {
++  it('tiles cover exactly the board with no overlap, and inner rects are inset by the gap', () => {
++    const board = generateBoard({ tier: 'bronze', rng: createRng('layout'), ctx });
++    const items = board.items.map(i => ({ ...i, revealed: false }));
++    const layout = computeLayout({ ...board, items }, { cellSize: 128, gap: 3 });
++    const { width, height } = boardPixelSize(board, 128);
++
++    expect([width, height]).toEqual([1280, 1024]);
++    expect(layout.reduce((s, t) => s + t.rect.w * t.rect.h, 0)).toBe(width * height);
++    for (const t of layout) {
++      expect(t.inner).toEqual({ x: t.rect.x + 3, y: t.rect.y + 3, w: t.rect.w - 6, h: t.rect.h - 6 });
++      expect(t.rect.x + t.rect.w).toBeLessThanOrEqual(width);
++      expect(t.rect.y + t.rect.h).toBeLessThanOrEqual(height);
++    }
++  });
++
++  it('contain/cover fitting keep the aspect ratio and center', () => {
++    const box = { x: 0, y: 0, w: 100, h: 100 };
++    expect(containFit(200, 100, box)).toEqual({ x: 0, y: 25, w: 100, h: 50 });
++    expect(coverFit(200, 100, box)).toEqual({ x: -50, y: 0, w: 200, h: 100 });
++  });
++});
++
++describe('bitmap font', () => {
++  it('has a well-formed glyph for every symbol the board can use', () => {
++    for (let i = 0; i < 36; i++) expect(FONT_GLYPHS[itemSymbol(i)]).toBeDefined();
++    expect(FONT_GLYPHS['?']).toBeDefined();
++
++    for (const [ch, rows] of Object.entries(FONT_GLYPHS)) {
++      expect(rows, ch).toHaveLength(GLYPH_HEIGHT);
++      for (const row of rows) expect(row).toMatch(new RegExp(`^[#.]{${GLYPH_WIDTH}}$`));
++      expect(rows.join('').includes('#'), ch).toBe(true);
++    }
++    const unique = new Set(Object.values(FONT_GLYPHS).map(rows => rows.join('|')));
++    expect(unique.size).toBe(Object.keys(FONT_GLYPHS).length);
++    expect(glyphFor('@')).toBe(FONT_GLYPHS['?']);
++  });
++
++  it('tint mixes a colour toward the base', () => {
++    expect(tint('#ff0000', '#000000', 0.5)).toBe('rgb(128, 0, 0)');
++    expect(tint('#ff0000', '#000000', 0)).toBe('rgb(255, 0, 0)');
++  });
++});
++
++describe('asset store', () => {
++  it('returns null (warned once) for missing files and refuses paths outside the asset directory', async () => {
++    const dir = tmpDir();
++    await writePng(path.join(dir, 'auction/unknown.png'), 128, 128, '#ff00ff');
++    fs.writeFileSync(path.join(path.dirname(dir), 'outside.png'), 'x');
++    const logger = { warn: vi.fn() };
++    const store = createAssetStore({ assetDir: dir, loadImage, logger });
++
++    expect(await store.unknown()).toMatchObject({ width: 128, height: 128 });
++    expect(await store.background()).toBeNull();
++    expect(await store.background()).toBeNull();
++    expect(logger.warn).toHaveBeenCalledTimes(1);
++
++    expect(await store.item({ image: `../${path.basename(dir)}/../outside.png` })).toBeNull();
++    expect(await store.item({ image: '../outside.png' })).toBeNull();
++    expect(await store.item(undefined)).toBeNull();
++    expect(store.stats()).toEqual({ loaded: 1, missing: 3 });
++  });
++});
++
++describe('board renderer', () => {
++  it('renders a 1280x1024 PNG with no assets at all (procedural fallbacks) and never throws', async () => {
++    const renderer = createBoardRenderer({ ctx, assetDir: tmpDir(), logger: quiet });
++    const out = await renderer.render(auctionView());
++
++    expect(out.buffer.subarray(1, 4).toString()).toBe('PNG');
++    const img = await loadImage(out.buffer);
++    expect([img.width, img.height]).toEqual([1280, 1024]);
++    expect(out.cached).toBe(false);
++  });
++
++  it('draws the provided art: unknown tile, item image, rarity badge, background, in the right places', async () => {
++    const dir = tmpDir();
++    const view = auctionView('pixels');
++    const items = view.auction.board.items;
++    const hidden = items.find(i => !i.revealed);
++    const shown = items.find(i => i.revealed);
++
++    await writePng(path.join(dir, 'auction/board-background.png'), 1280, 1024, '#336699');
++    await writePng(path.join(dir, 'auction/unknown.png'), 128, 128, '#ff00ff');
++    await writePng(path.join(dir, ctx.pool.byId.get(shown.item.id).image), 64, 64, '#00ffff');
++    await writePng(path.join(dir, `rarity/${shown.item.rarity}.png`), 32, 32, '#ffff00');
++
++    const renderer = createBoardRenderer({ ctx, assetDir: dir, logger: quiet });
++    const { buffer } = await renderer.render(view);
++    const center = it => [it.x * 128 + (it.w * 128) / 2, it.y * 128 + (it.h * 128) / 2].map(Math.floor);
++
++    expect(await pixelAt(buffer, ...center(hidden))).toEqual([255, 0, 255]); // unknown tile
++    expect(await pixelAt(buffer, ...center(shown))).toEqual([0, 255, 255]); // item art
++    expect(await pixelAt(buffer, shown.x * 128 + 1, shown.y * 128 + 1)).toEqual([51, 102, 153]); // gap shows the background
++
++    const badgeX = shown.x * 128 + shown.w * 128 - 3 - 44 / 2 - 4;
++    const badgeY = shown.y * 128 + shown.h * 128 - 3 - 44 / 2 - 4;
++    expect(await pixelAt(buffer, Math.floor(badgeX), Math.floor(badgeY))).toEqual([255, 255, 0]); // rarity badge, separate from the art
++    expect(renderer.stats().missing).toBeGreaterThan(0); // other items fell back to placeholders
++  });
++
++  it('caches by visual state: same board reuses the image, a new reveal or swap redraws', async () => {
++    const renderer = createBoardRenderer({ ctx, assetDir: tmpDir(), logger: quiet });
++    const view = auctionView('cache', 2, 'cache-1');
++
++    const first = await renderer.render(view);
++    const again = await renderer.render({ ...view, status: 'active', stage: 'reveal_wait' }); // only the timing changed
++    expect(again.cached).toBe(true);
++    expect(again.buffer).toBe(first.buffer);
++
++    const moreRevealed = auctionView('cache', 3, 'cache-1');
++    expect((await renderer.render(moreRevealed)).cached).toBe(false);
++
++    const withSwap = { ...moreRevealed, auction: { ...moreRevealed.auction, result: { swaps: [{ idx: 0 }] } } };
++    expect((await renderer.render(withSwap)).cached).toBe(false);
++
++    renderer.forget('cache-1');
++    expect((await renderer.render(withSwap)).cached).toBe(false);
++  });
++
++  it('keeps only a bounded number of cached boards', async () => {
++    const renderer = createBoardRenderer({ ctx, assetDir: tmpDir(), logger: quiet, maxCached: 2 });
++    const [a, b, c] = ['a', 'b', 'c'].map(id => auctionView('lru', 2, id));
++    await renderer.render(a);
++    await renderer.render(b);
++    await renderer.render(c);
++    expect((await renderer.render(c)).cached).toBe(true);
++    expect((await renderer.render(a)).cached).toBe(false); // evicted
++  });
++
++  it('highlights items that the Final Unveil swapped', async () => {
++    const view = auctionView('swap', 3);
++    const target = view.auction.board.items.find(i => i.revealed);
++    view.auction.result = { swaps: [{ idx: target.idx }] };
++
++    const renderer = createBoardRenderer({ ctx, assetDir: tmpDir(), logger: quiet });
++    const { buffer } = await renderer.render(view);
++    const midY = Math.floor(target.y * 128 + (target.h * 128) / 2);
++    expect(await pixelAt(buffer, target.x * 128 + 3 + 2, midY)).toEqual([255, 213, 79]);
++  });
++
++  it('disables itself when the canvas module is unavailable', async () => {
++    const logger = { warn: vi.fn() };
++    const loadCanvas = vi.fn(async () => { throw new Error('no canvas here'); });
++    const renderer = createBoardRenderer({ ctx, assetDir: tmpDir(), logger, loadCanvas });
++
++    expect(await renderer.render(auctionView())).toBeNull();
++    expect(await renderer.render(auctionView())).toBeNull();
++    expect(loadCanvas).toHaveBeenCalledTimes(1);
++    expect(logger.warn).toHaveBeenCalledTimes(1);
++  });
++
++  it('has nothing to draw for lobbies', async () => {
++    const renderer = createBoardRenderer({ ctx, assetDir: tmpDir(), logger: quiet });
++    expect(await renderer.render({ id: 'x', kind: 'lobby' })).toBeNull();
++  });
++});
++
++describe('messages with a board image', () => {
++  const gridLine = /^[0-9A-Z]( [0-9A-Z]){9}$/m;
++
++  it('attaches board.png, points the embed at it and drops the ASCII grid', () => {
++    const runnerView = (() => {
++      const v = auctionView('msg');
++      return { ...v, id: 'x', tier: 'gold', tierConfig: ctx.config.tiers.gold, stage: 'bidding', round: 3, totalRounds: 5, deadlineMs: Date.now() + 30000 };
++    })();
++
++    const withImage = buildPayload(runnerView, { boardImage: { buffer: Buffer.from('png-bytes') } });
++    expect(withImage.files).toHaveLength(1);
++    expect(withImage.files[0].name).toBe('board.png');
++    const embed = withImage.embeds[0].toJSON();
++    expect(embed.image.url).toBe('attachment://board.png');
++    expect(embed.description).not.toMatch(gridLine);
++    expect(embed.description).toContain('???');
++
++    const textOnly = buildPayload(runnerView);
++    expect(textOnly.files).toBeUndefined();
++    expect(textOnly.embeds[0].toJSON().image).toBeUndefined();
++    expect(textOnly.embeds[0].toJSON().description).toMatch(gridLine);
++  });
++});
++
++describe('notifier with a board renderer', () => {
++  const GUILD = '100000000000000001';
++  const A = '200000000000000001';
++  let env;
++
++  async function boot(renderer) {
++    const db = openDatabase(':memory:');
++    const clock = { t: 1_000_000_000_000 };
++    const runner = createAuctionRunner({
++      db, ctx, notifier: { update() {} }, now: () => clock.t,
++      rng: createRng('notifier-render'), setTimer: () => ({}), clearTimer: () => {},
++    });
++    getOrCreateUser(db, GUILD, A, 1);
++    const channel = { messages: { edit: vi.fn(async () => ({})) }, send: vi.fn(async () => ({ id: 'new' })) };
++    const client = { channels: { fetch: vi.fn(async () => channel) } };
++    const notifier = createDiscordNotifier({ client, db, getRunner: () => runner, boardRenderer: renderer });
++
++    const lobby = runner.createLobby({ guildId: GUILD, channelId: '300000000000000001', creator: { discordUserId: A, name: 'A' }, tier: 'bronze' });
++    db.prepare('UPDATE auctions SET message_id = ? WHERE id = ?').run('msg-1', lobby.auctionId);
++    return { db, clock, runner, channel, notifier, id: lobby.auctionId };
++  }
++
++  const fakeRenderer = () => ({ render: vi.fn(async () => ({ buffer: Buffer.from('img'), hash: 'h' })), forget: vi.fn() });
++
++  beforeEach(() => { env = null; });
++
++  it('edits with the new board.png and clears old attachments; lobby edits carry no image', async () => {
++    const renderer = fakeRenderer();
++    env = await boot(renderer);
++
++    await env.notifier.update(env.id, 'lobby');
++    expect(renderer.render).not.toHaveBeenCalled();
++    expect(env.channel.messages.edit.mock.calls[0][1]).toMatchObject({ attachments: [] });
++    expect(env.channel.messages.edit.mock.calls[0][1].files).toBeUndefined();
++
++    env.clock.t += 25_000;
++    await env.runner.advance(env.id);
++    await env.notifier.update(env.id, 'active');
++    const payload = env.channel.messages.edit.mock.calls.at(-1)[1];
++    expect(payload.files).toHaveLength(1);
++    expect(payload.attachments).toEqual([]);
++    expect(payload.embeds[0].toJSON().image.url).toBe('attachment://board.png');
++  });
++
++  it('falls back to the text board when rendering fails, and still updates the message', async () => {
++    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
++    const renderer = { render: vi.fn(async () => { throw new Error('canvas exploded'); }), forget: vi.fn() };
++    env = await boot(renderer);
++    env.clock.t += 25_000;
++    await env.runner.advance(env.id);
++    await env.notifier.update(env.id, 'active');
++
++    const payload = env.channel.messages.edit.mock.calls.at(-1)[1];
++    expect(payload.files).toBeUndefined();
++    expect(payload.embeds[0].toJSON().description).toMatch(/^[0-9A-Z]( [0-9A-Z]){9}$/m);
++    expect(errors).toHaveBeenCalled();
++    errors.mockRestore();
++  });
++
++  it('forgets the cached image once the auction is finished', async () => {
++    const renderer = fakeRenderer();
++    env = await boot(renderer);
++    env.db.prepare("UPDATE auctions SET status = 'cancelled', stage = 'done' WHERE id = ?").run(env.id);
++    await env.notifier.update(env.id, 'cancelled');
++    expect(renderer.forget).toHaveBeenCalledWith(env.id);
++  });
++});
++
++describe('asset checker script', () => {
++  const run = (dir, ...extra) => spawnSync(process.execPath, ['scripts/check-auction-assets.js', '--assets', dir, ...extra], { encoding: 'utf8' });
++
++  it('lists what is missing, warns about wrong sizes, and only fails with --strict', async () => {
++    const dir = tmpDir();
++    await writePng(path.join(dir, 'auction/unknown.png'), 100, 100, '#ff00ff'); // wrong size
++    await writePng(path.join(dir, 'rarity/common.png'), 48, 48, '#999999');
++    await writePng(path.join(dir, 'items/images/common_1x1_a.png'), 128, 128, '#ffffff');
++    await writePng(path.join(dir, 'items/images/common_2x1_a.png'), 128, 128, '#ffffff'); // should be 2:1
++
++    const relaxed = run(dir);
++    expect(relaxed.status).toBe(0);
++    expect(relaxed.stdout).toContain('Found 4/200 expected files, 196 missing, 2 warnings.');
++    expect(relaxed.stdout).toContain('auction/board-background.png');
++    expect(relaxed.stdout).toContain('unknown.png: 100x100, expected 128x128');
++    expect(relaxed.stdout).toContain('common_2x1_a.png: aspect 1.00 does not match footprint 2x1');
++
++    expect(run(dir, '--strict', '1').status).toBe(1);
++  });
++});
+-- 
+2.43.0
+

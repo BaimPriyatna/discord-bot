@@ -5,7 +5,7 @@ import {
   TextInputStyle,
   ActionRowBuilder,
 } from 'discord.js';
-import { getOrCreateUser, claimDaily } from '../../shared/transactions.js';
+import { getOrCreateUser, claimDaily, transferChips } from '../../shared/transactions.js';
 import { nowUnix } from '../../shared/database.js';
 import { getEmoji } from '../../shared/emojis.js';
 import { formatNumber } from './modes/cash-game/buy-in.js';
@@ -18,6 +18,24 @@ export function takePendingStartOptions(key) {
   const opts = pendingStartOptions.get(key) ?? {};
   pendingStartOptions.delete(key);
   return opts;
+}
+
+export async function isBotOwner(client, discordUserId) {
+  const envOwners = (process.env.BOT_OWNER_ID || process.env.OWNER_ID || '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean);
+  if (envOwners.includes(discordUserId)) return true;
+  const app = client?.application;
+  if (!app) return false;
+  if (!app.owner && typeof app.fetch === 'function') {
+    await app.fetch().catch(() => {});
+  }
+  const owner = app.owner;
+  if (!owner) return false;
+  if (owner.id === discordUserId) return true;
+  if (owner.members?.has?.(discordUserId)) return true;
+  return owner.ownerId === discordUserId;
 }
 
 export const COMMAND_DEFINITIONS = [
@@ -36,6 +54,11 @@ export const COMMAND_DEFINITIONS = [
   new SlashCommandBuilder()
     .setName('balance')
     .setDescription('Check your chip balance in this server'),
+  new SlashCommandBuilder()
+    .setName('transfer')
+    .setDescription('Transfer chips to another player')
+    .addUserOption(o => o.setName('user').setDescription('Recipient player').setRequired(true))
+    .addIntegerOption(o => o.setName('amount').setDescription('Amount of chips to transfer').setRequired(true).setMinValue(1)),
   new SlashCommandBuilder()
     .setName('leaderboard')
     .setDescription('Top 10 chip holders in this server'),
@@ -107,6 +130,45 @@ export async function handleSlashCommand(interaction, db) {
       return;
     }
 
+    case 'transfer': {
+      const targetUser = interaction.options.getUser('user', true);
+      const amount = interaction.options.getInteger('amount', true);
+      if (targetUser.bot) {
+        await interaction.reply({ content: 'You cannot transfer chips to a bot.', ephemeral: true });
+        return;
+      }
+
+      const owner = await isBotOwner(interaction.client, discordUserId);
+      const res = transferChips(db, {
+        guildId,
+        fromDiscordId: discordUserId,
+        toDiscordId: targetUser.id,
+        amount,
+        isOwner: owner,
+        interactionId: interaction.id,
+        now,
+      });
+
+      if (!res.ok) {
+        await interaction.reply({ content: res.error ?? 'Could not complete transfer.', ephemeral: true });
+        return;
+      }
+
+      const chip = getEmoji('chip', 'chips');
+      if (res.isOwner) {
+        await interaction.reply(
+          `<@${discordUserId}> transferred **${formatNumber(res.amount)}** ${chip} to <@${targetUser.id}>. ` +
+          `(<@${targetUser.id}> balance: **${formatNumber(res.recipientBalanceAfter)}** ${chip})`
+        );
+      } else {
+        await interaction.reply(
+          `<@${discordUserId}> transferred **${formatNumber(res.amount)}** ${chip} to <@${targetUser.id}>. ` +
+          `(Your balance: **${formatNumber(res.senderBalanceAfter)}** ${chip})`
+        );
+      }
+      return;
+    }
+
     case 'help': {
       await interaction.reply([
         '**Game Bot — Quick Guide**',
@@ -114,6 +176,7 @@ export async function handleSlashCommand(interaction, db) {
         '• `/buckshot` — Challenge the Dealer or another player in Buckshot Roulette.',
         '• `/daily` — Claim 200 free chips every 24 hours.',
         '• `/balance` — Check your chip balance in this server.',
+        '• `/transfer` — Transfer chips to another player.',
         '',
         '**Texas Hold\'em:**',
         '• Join a waiting table with **Join** (2–6 players), host presses **Start**.',

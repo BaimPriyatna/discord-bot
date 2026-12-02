@@ -1,7 +1,8 @@
-import { generateBoard, revealTargetCount } from './board.js';
+import { generateBoard, revealRoundItems } from './board.js';
 import { BOT_ROSTER, createBotState, decideBotBid } from './bots.js';
 import { applyFinalUnveil } from './luck.js';
 import { buildPublicSnapshot, expectedValue } from './public-info.js';
+import { createRng } from './rng.js';
 
 /**
  * Pure auction engine. No Discord, no database, no timers: callers drive the phases and persist
@@ -31,14 +32,14 @@ export function createAuction({ id, tier = 'bronze', humans = [], ctx, rng }) {
   const [luckMin, luckMax] = config.bots.luckRange;
 
   const humanSeats = humans.map(h => ({
-    id: h.id, kind: 'human', name: h.name, luck: h.luck ?? 0, funds: h.funds, bid: 0, bidSeq: 0,
+    id: h.id, kind: 'human', name: h.name, luck: h.luck ?? 0, funds: h.funds, bid: 0, lastClosedBid: 0, bidSeq: 0, lastBidRound: 0,
   }));
   const botSeats = personas.map(persona => {
     const bot = createBotState(persona, rng, ctx, tier);
     return {
       id: `bot:${persona.id}`, kind: 'bot', name: persona.name,
       luck: luckMin + rng.int(luckMax - luckMin + 1),
-      funds: bot.cap, bid: 0, bidSeq: 0, bot,
+      funds: bot.cap, bid: 0, lastClosedBid: 0, bidSeq: 0, lastBidRound: 0, bot,
     };
   });
 
@@ -50,20 +51,19 @@ export function createAuction({ id, tier = 'bronze', humans = [], ctx, rng }) {
 }
 
 /** Reveal for the next round and open bidding. */
-export function startRound(ctx, state) {
-  const { config } = ctx;
+export function startRound(ctx, state, rng = createRng()) {
+  const { config, pool } = ctx;
   if (state.result) throw new Error('AUCTION_SETTLED');
   if (state.phase === 'bidding') throw new Error('ROUND_IN_PROGRESS');
   if (state.round >= config.rounds.total) throw new Error('NO_MORE_ROUNDS');
 
   state.round += 1;
-  const before = state.board.revealedCount;
-  state.board.revealedCount = Math.max(before, revealTargetCount(state.board, state.round, config));
+  const newlyRevealed = revealRoundItems(state.board, state.round, { config, pool, rng });
   state.phase = 'bidding';
 
   return {
     round: state.round,
-    newlyRevealed: state.board.revealOrder.slice(before, state.board.revealedCount),
+    newlyRevealed,
   };
 }
 
@@ -72,6 +72,7 @@ export function placeBid(ctx, state, seatId, amount) {
   const seat = state.seats.find(s => s.id === seatId);
   if (!seat) return fail('unknown_seat');
   if (!Number.isInteger(amount) || amount <= 0) return fail('invalid_amount');
+  if (seat.lastBidRound === state.round) return fail('already_bid_this_round');
 
   const tierCfg = ctx.config.tiers[state.tier];
   if (seat.bid === 0) {
@@ -85,6 +86,7 @@ export function placeBid(ctx, state, seatId, amount) {
   const delta = amount - seat.bid;
   seat.bid = amount;
   seat.bidSeq = ++state.bidSeq;
+  seat.lastBidRound = state.round;
   state.bids.push({ seq: seat.bidSeq, seatId, amount, round: state.round });
   return { ok: true, seq: seat.bidSeq, delta, amount };
 }
@@ -138,6 +140,7 @@ export function evaluateEarlyWin(ctx, state) {
 export function endBidding(ctx, state) {
   if (state.phase !== 'bidding') throw new Error('NOT_BIDDING');
   state.phase = 'ended';
+  for (const seat of state.seats) seat.lastClosedBid = seat.bid;
 
   if (state.round >= ctx.config.rounds.total) return { done: true, reason: 'final_round' };
 
@@ -215,15 +218,44 @@ export function getPublicView(ctx, state, viewerId) {
       rows: state.board.rows,
       items: state.board.items.map(it => {
         const known = revealed.get(it.idx);
-        const base = { idx: it.idx, x: it.x, y: it.y, w: it.w, h: it.h, revealed: Boolean(known) };
-        return known
-          ? { ...base, item: { id: known.id, name: known.name, rarity: known.rarity, value: known.value } }
-          : base;
+        const sizeRevealed = Boolean(it.sizeRevealed || known);
+        const rarityRevealed = Boolean(it.rarityRevealed || known);
+        const entry = {
+          idx: it.idx,
+          revealSeq: it.revealSeq ?? null,
+          sizeRevealed,
+          rarityRevealed,
+          revealed: Boolean(known),
+        };
+        if (sizeRevealed) {
+          entry.x = it.x;
+          entry.y = it.y;
+          entry.w = it.w;
+          entry.h = it.h;
+        }
+        if (rarityRevealed) {
+          entry.rarity = known ? known.rarity : pool.byId.get(it.finalItemId ?? it.itemId).rarity;
+          if (it.rarityCell) entry.rarityCell = it.rarityCell;
+        }
+        if (known) {
+          entry.item = { id: known.id, name: known.name, rarity: known.rarity, value: known.value };
+        }
+        return entry;
       }),
     },
     revealedValue: snapshot.revealedValue,
-    seats: state.seats.map(s => ({ id: s.id, name: s.name, kind: s.kind })),
-    you: viewer ? { bid: viewer.bid, luck: viewer.luck, funds: viewer.funds } : null,
+    seats: state.seats.map(s => ({
+      id: s.id,
+      name: s.name,
+      kind: s.kind,
+      bid: state.phase === 'bidding' ? (s.lastClosedBid ?? 0) : s.bid,
+    })),
+    you: viewer ? {
+      bid: viewer.bid,
+      luck: viewer.luck,
+      funds: viewer.funds,
+      hasBidThisRound: viewer.lastBidRound === state.round,
+    } : null,
   };
 
   if (config.table.showBidderCount) view.bidders = state.seats.filter(s => s.bid > 0).length;

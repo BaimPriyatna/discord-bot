@@ -1,0 +1,1675 @@
+From 7c162f4af1ac09a6637ae1fc565f5c075f6eaafc Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 29 Nov 2026 16:01:22 +0000
+Subject: [PATCH 1/4] Add auction engine (phase 1) and balancing simulation
+
+Pure, Discord-free and database-free engine under src/modules/auction/core:
+- 10x8 board generator (guillotine partition, footprints 1..4 x 1..4, full
+  coverage), value band and max-share checks done before the board is locked
+- placeholder item pool (16 footprints x 6 rarities); value belongs to the
+  definition and is driven by rarity only
+- hidden persistent bids, reveal schedule, early win (ratio over
+  max(second, reserve) plus an expected-value floor), Final Unveil where the
+  winner's Luck can swap still-hidden items within the same footprint
+- settlement result (payment, refunds, award, discard when a bot wins) that is
+  idempotent and never rerolls Luck
+- 8 named bots that only see public information (revealed items + pool means
+  by footprint), never read other bids, and persist params and decisions
+- per-tier valueCalibration measured by measureCalibration, guarded by tests
+- crypto-backed RNG for production, seeded RNG for tests and simulations
+
+Add scripts/simulate-auction.js (npm run simulate:auction): bots-only and
+human-proxy modes, early-win rates, price/value, per-bot win rates, Luck swing
+and --calibrate. Add tests/auction-engine.test.js (35 tests).
+---
+ package.json                            |   1 +
+ scripts/simulate-auction.js             | 152 ++++++++
+ src/modules/auction/core/board.js       | 136 +++++++
+ src/modules/auction/core/bots.js        | 168 +++++++++
+ src/modules/auction/core/calibration.js |  28 ++
+ src/modules/auction/core/config.js      |  80 ++++
+ src/modules/auction/core/engine.js      | 234 ++++++++++++
+ src/modules/auction/core/luck.js        |  42 +++
+ src/modules/auction/core/pool.js        | 126 +++++++
+ src/modules/auction/core/public-info.js |  47 +++
+ src/modules/auction/core/rng.js         |  66 ++++
+ tests/auction-engine.test.js            | 466 ++++++++++++++++++++++++
+ 12 files changed, 1546 insertions(+)
+ create mode 100644 scripts/simulate-auction.js
+ create mode 100644 src/modules/auction/core/board.js
+ create mode 100644 src/modules/auction/core/bots.js
+ create mode 100644 src/modules/auction/core/calibration.js
+ create mode 100644 src/modules/auction/core/config.js
+ create mode 100644 src/modules/auction/core/engine.js
+ create mode 100644 src/modules/auction/core/luck.js
+ create mode 100644 src/modules/auction/core/pool.js
+ create mode 100644 src/modules/auction/core/public-info.js
+ create mode 100644 src/modules/auction/core/rng.js
+ create mode 100644 tests/auction-engine.test.js
+
+diff --git a/package.json b/package.json
+index 4e8115e..2d36efd 100644
+--- a/package.json
++++ b/package.json
+@@ -7,6 +7,7 @@
+     "test": "vitest run",
+     "migrate:curse-luck": "node scripts/migrate-add-curse-luck.js",
+     "migrate:global-players": "node scripts/migrate-global-players.js",
++    "simulate:auction": "node scripts/simulate-auction.js",
+     "generate:cards": "node scripts/generate-cards.js",
+     "generate:emojis": "node scripts/generate-emojis.js",
+     "generate:buckshot-emojis": "node scripts/generate-buckshot-emojis.js",
+diff --git a/scripts/simulate-auction.js b/scripts/simulate-auction.js
+new file mode 100644
+index 0000000..536c40f
+--- /dev/null
++++ b/scripts/simulate-auction.js
+@@ -0,0 +1,152 @@
++/**
++ * Auction balancing simulation (no Discord, no database).
++ *
++ *   node scripts/simulate-auction.js --tier bronze --n 3000 --seed 1
++ *   node scripts/simulate-auction.js --tier silver --mode proxy --proxy-shading 0.9 --proxy-luck 0
++ *
++ * Modes:
++ *   bots   six bots only (default): measures early-win rate, price/value, per-bot win rate
++ *   proxy  one rational "human" proxy bidding shading * publicExpectedValue + five bots:
++ *          measures what an average player earns against the room
++ */
++import { createAuctionContext } from '../src/modules/auction/core/pool.js';
++import { createRng } from '../src/modules/auction/core/rng.js';
++import {
++  createAuction, startRound, placeBid, runBotBids, endBidding, resolveAuction,
++} from '../src/modules/auction/core/engine.js';
++import { buildPublicSnapshot, expectedValue } from '../src/modules/auction/core/public-info.js';
++import { measureCalibration } from '../src/modules/auction/core/calibration.js';
++
++function parseArgs(argv) {
++  const out = { tier: 'bronze', n: 2000, seed: 1, mode: 'bots', 'proxy-shading': 0.9, 'proxy-luck': 0 };
++  for (let i = 0; i < argv.length; i += 2) {
++    const key = argv[i].replace(/^--/, '');
++    const raw = argv[i + 1];
++    out[key] = Number.isNaN(Number(raw)) ? raw : Number(raw);
++  }
++  return out;
++}
++
++const mean = xs => (xs.length ? xs.reduce((s, x) => s + x, 0) / xs.length : 0);
++function percentile(xs, p) {
++  if (xs.length === 0) return 0;
++  const sorted = [...xs].sort((a, b) => a - b);
++  return sorted[Math.min(sorted.length - 1, Math.floor(p * sorted.length))];
++}
++const pct = x => `${(x * 100).toFixed(1)}%`;
++
++function proxyBid(ctx, state, seat, shading) {
++  const snapshot = buildPublicSnapshot(state, ctx.pool);
++  const tierCfg = ctx.config.tiers[state.tier];
++  const target = Math.min(shading * expectedValue(snapshot, ctx.stats), seat.funds);
++  const opening = tierCfg.openingBid;
++  const inc = tierCfg.minRaiseIncrement;
++  if (target < opening) return;
++  const snapped = opening + Math.floor((target - opening) / inc) * inc;
++  if (seat.bid === 0 ? snapped >= opening : snapped >= seat.bid + inc) placeBid(ctx, state, seat.id, snapped);
++}
++
++function runOne(ctx, args, index) {
++  const rng = createRng(`${args.seed}:${index}`);
++  const humans = args.mode === 'proxy'
++    ? [{ id: 'proxy', name: 'Proxy', luck: args['proxy-luck'], funds: 1e9 }]
++    : [];
++  const state = createAuction({ id: `sim-${index}`, tier: args.tier, humans, ctx, rng });
++  const proxy = state.seats.find(s => s.id === 'proxy');
++
++  let ended = null;
++  for (let round = 1; round <= ctx.config.rounds.total; round++) {
++    startRound(ctx, state);
++    if (proxy) proxyBid(ctx, state, proxy, args['proxy-shading']);
++    runBotBids(ctx, state, rng);
++    ended = endBidding(ctx, state);
++    if (ended.done) break;
++  }
++  const result = resolveAuction(ctx, state, rng);
++  return { state, result, ended };
++}
++
++function main() {
++  const args = parseArgs(process.argv.slice(2));
++  const ctx = createAuctionContext();
++
++  if (args.calibrate !== undefined) {
++    console.log('valueCalibration check (put `suggested` into config.tiers[tier].valueCalibration):');
++    for (const tier of Object.keys(ctx.config.tiers)) {
++      const m = measureCalibration(ctx, tier, { n: 3000, rng: createRng(`calibrate:${tier}`) });
++      console.log(`  ${tier.padEnd(7)} bias ${pct(m.bias)}  expected ${m.meanExpected.toFixed(0)}  true ${m.meanTrue.toFixed(0)}  suggested ${m.suggested}`);
++    }
++    return;
++  }
++  const tierCfg = ctx.config.tiers[args.tier];
++  if (!tierCfg) throw new Error(`Unknown tier ${args.tier}`);
++
++  const earlyByRound = {};
++  const itemCounts = [];
++  const attempts = [];
++  const totals = [];
++  const ratios = [];
++  const margins = [];
++  const botAppear = {};
++  const botWins = {};
++  const proxy = { wins: 0, nets: [], winMargins: [] };
++  let noWinner = 0;
++  let swapAuctions = 0;
++
++  for (let i = 0; i < args.n; i++) {
++    const { state, result } = runOne(ctx, args, i);
++    itemCounts.push(state.board.items.length);
++    attempts.push(state.board.attempts);
++    totals.push(result.totalValue);
++    if (result.swaps.length > 0) swapAuctions++;
++
++    if (result.reason === 'early_win') earlyByRound[result.round] = (earlyByRound[result.round] ?? 0) + 1;
++
++    for (const s of state.seats.filter(x => x.kind === 'bot')) botAppear[s.name] = (botAppear[s.name] ?? 0) + 1;
++
++    if (!result.winner) {
++      noWinner++;
++      continue;
++    }
++    ratios.push(result.winner.price / result.totalValue);
++    margins.push((result.totalValue - result.winner.price) / result.winner.price);
++    if (result.winner.kind === 'bot') botWins[result.winner.name] = (botWins[result.winner.name] ?? 0) + 1;
++
++    if (args.mode === 'proxy') {
++      if (result.winner.seatId === 'proxy') {
++        proxy.wins++;
++        proxy.nets.push(result.totalValue - result.winner.price);
++        proxy.winMargins.push((result.totalValue - result.winner.price) / result.winner.price);
++      } else {
++        proxy.nets.push(0);
++      }
++    }
++  }
++
++  const n = args.n;
++  const earlyTotal = Object.values(earlyByRound).reduce((s, x) => s + x, 0);
++  console.log(`\n=== Auction simulation: tier=${args.tier} mode=${args.mode} n=${n} seed=${args.seed} ===`);
++  console.log(`band ${tierCfg.valueBand.join('-')}  opening ${tierCfg.openingBid}  increment ${tierCfg.minRaiseIncrement}`);
++  console.log(`items/board       mean ${mean(itemCounts).toFixed(1)}  min ${Math.min(...itemCounts)}  max ${Math.max(...itemCounts)}`);
++  console.log(`board attempts    mean ${mean(attempts).toFixed(1)}  p95 ${percentile(attempts, 0.95)}  max ${Math.max(...attempts)}`);
++  console.log(`board value       mean ${mean(totals).toFixed(0)}  p10 ${percentile(totals, 0.1)}  p90 ${percentile(totals, 0.9)}`);
++  console.log(`early win         total ${pct(earlyTotal / n)}  by round: ${[1, 2, 3, 4].map(r => `R${r} ${pct((earlyByRound[r] ?? 0) / n)}`).join('  ')}`);
++  console.log(`no winner         ${pct(noWinner / n)}`);
++  console.log(`price / value     mean ${mean(ratios).toFixed(3)}  p10 ${percentile(ratios, 0.1).toFixed(3)}  p50 ${percentile(ratios, 0.5).toFixed(3)}  p90 ${percentile(ratios, 0.9).toFixed(3)}`);
++  console.log(`winner margin     mean ${pct(mean(margins))} of price (value - price)`);
++  console.log(`luck swaps        ${pct(swapAuctions / n)} of auctions had a Final Unveil swap`);
++
++  console.log('\nbot win rate (wins / appearances):');
++  for (const name of Object.keys(botAppear).sort()) {
++    console.log(`  ${name.padEnd(18)} ${pct((botWins[name] ?? 0) / botAppear[name])}  (${botWins[name] ?? 0}/${botAppear[name]})`);
++  }
++
++  if (args.mode === 'proxy') {
++    console.log(`\nproxy (shading ${args['proxy-shading']}, luck ${args['proxy-luck']}):`);
++    console.log(`  win rate           ${pct(proxy.wins / n)}`);
++    console.log(`  margin when wins   ${pct(mean(proxy.winMargins))} of price`);
++    console.log(`  net per auction    ${mean(proxy.nets).toFixed(1)} chips (${pct(mean(proxy.nets) / mean(totals))} of mean board value)`);
++  }
++}
++
++main();
+diff --git a/src/modules/auction/core/board.js b/src/modules/auction/core/board.js
+new file mode 100644
+index 0000000..906bd2f
+--- /dev/null
++++ b/src/modules/auction/core/board.js
+@@ -0,0 +1,136 @@
++import { RARITIES, sizeKey } from './pool.js';
++
++function stopProbability(w, h) {
++  const area = w * h;
++  if (area <= 1) return 1;
++  if (area <= 2) return 0.9;
++  if (area <= 4) return 0.7;
++  if (area <= 8) return 0.45;
++  if (area <= 12) return 0.25;
++  return 0.15;
++}
++
++/**
++ * Recursive guillotine partition of the grid into rectangles with every side <= maxSide.
++ * Guarantees full coverage and no overlap by construction.
++ */
++export function partitionGrid(rng, cols, rows, maxSide) {
++  const leaves = [];
++  const stack = [{ x: 0, y: 0, w: cols, h: rows }];
++
++  while (stack.length > 0) {
++    const r = stack.pop();
++    const mustCutWidth = r.w > maxSide;
++    const mustCutHeight = r.h > maxSide;
++    let axis = null;
++
++    if (mustCutWidth && mustCutHeight) axis = rng.int(2) === 0 ? 'v' : 'h';
++    else if (mustCutWidth) axis = 'v';
++    else if (mustCutHeight) axis = 'h';
++    else if (r.w * r.h > 1 && rng.float() >= stopProbability(r.w, r.h)) {
++      const canCutWidth = r.w >= 2;
++      const canCutHeight = r.h >= 2;
++      if (canCutWidth && canCutHeight) axis = rng.float() < r.w / (r.w + r.h) ? 'v' : 'h';
++      else axis = canCutWidth ? 'v' : 'h';
++    }
++
++    if (!axis) {
++      leaves.push(r);
++    } else if (axis === 'v') {
++      const cut = 1 + rng.int(r.w - 1);
++      stack.push({ x: r.x, y: r.y, w: cut, h: r.h }, { x: r.x + cut, y: r.y, w: r.w - cut, h: r.h });
++    } else {
++      const cut = 1 + rng.int(r.h - 1);
++      stack.push({ x: r.x, y: r.y, w: r.w, h: cut }, { x: r.x, y: r.y + cut, w: r.w, h: r.h - cut });
++    }
++  }
++
++  leaves.sort((a, b) => a.y - b.y || a.x - b.x);
++  return leaves.map((leaf, idx) => ({ idx, ...leaf }));
++}
++
++/**
++ * Generate and lock a board: layout, item identities, value band check, reveal order.
++ * Rejection happens here, before the board is locked; a locked board is never rerolled.
++ */
++export function generateBoard({ tier, rng, ctx }) {
++  const { config, pool, stats } = ctx;
++  const { columns, rows, maxItemSide } = config.grid;
++  const tierCfg = config.tiers[tier];
++  if (!tierCfg) throw new Error(`Unknown tier: ${tier}`);
++  const [bandMin, bandMax] = tierCfg.valueBand;
++
++  for (let attempt = 1; attempt <= config.board.maxAttempts; attempt++) {
++    const leaves = partitionGrid(rng, columns, rows, maxItemSide);
++    if (leaves.length < config.board.minItems || leaves.length > config.board.maxItems) continue;
++
++    const items = [];
++    let total = 0;
++    let largest = 0;
++    for (const leaf of leaves) {
++      const rarity = RARITIES[rng.weighted(stats.weights(tier, leaf.w, leaf.h))];
++      const def = rng.pick(pool.bySize.get(sizeKey(leaf.w, leaf.h)).get(rarity));
++      items.push({ ...leaf, itemId: def.id });
++      total += def.value;
++      largest = Math.max(largest, def.value);
++    }
++
++    if (total < bandMin || total > bandMax) continue;
++    if (largest / total > config.board.maxItemShare) continue;
++
++    return {
++      cols: columns,
++      rows,
++      items,
++      revealOrder: rng.shuffle(items.map(it => it.idx)),
++      revealedCount: 0,
++      attempts: attempt,
++    };
++  }
++
++  throw new Error('BOARD_GENERATION_FAILED');
++}
++
++/** Returns a list of problems; an empty list means the board is valid. */
++export function validateBoard(board, ctx) {
++  const { pool, config } = ctx;
++  const errors = [];
++  const covered = Array.from({ length: board.rows }, () => new Array(board.cols).fill(0));
++
++  for (const it of board.items) {
++    if (it.w < 1 || it.h < 1 || it.w > config.grid.maxItemSide || it.h > config.grid.maxItemSide) {
++      errors.push(`item ${it.idx}: invalid footprint ${it.w}x${it.h}`);
++    }
++    if (it.x < 0 || it.y < 0 || it.x + it.w > board.cols || it.y + it.h > board.rows) {
++      errors.push(`item ${it.idx}: out of bounds`);
++      continue;
++    }
++    const def = pool.byId.get(it.itemId);
++    if (!def) errors.push(`item ${it.idx}: unknown definition ${it.itemId}`);
++    else if (def.width !== it.w || def.height !== it.h) errors.push(`item ${it.idx}: definition footprint mismatch`);
++
++    for (let y = it.y; y < it.y + it.h; y++) {
++      for (let x = it.x; x < it.x + it.w; x++) covered[y][x]++;
++    }
++  }
++
++  for (let y = 0; y < board.rows; y++) {
++    for (let x = 0; x < board.cols; x++) {
++      if (covered[y][x] === 0) errors.push(`cell ${x},${y} not covered`);
++      if (covered[y][x] > 1) errors.push(`cell ${x},${y} overlapped`);
++    }
++  }
++
++  const order = [...board.revealOrder].sort((a, b) => a - b);
++  if (order.length !== board.items.length || order.some((v, i) => v !== i)) {
++    errors.push('revealOrder is not a permutation of item indices');
++  }
++  return errors;
++}
++
++/** Cumulative number of items revealed once `round` has started (at least +1 per round). */
++export function revealTargetCount(board, round, config) {
++  const n = board.items.length;
++  const raw = Math.round(n * config.rounds.revealCumulative[round - 1]);
++  return Math.min(n - 1, Math.max(raw, board.revealedCount + 1));
++}
+diff --git a/src/modules/auction/core/bots.js b/src/modules/auction/core/bots.js
+new file mode 100644
+index 0000000..77e456e
+--- /dev/null
++++ b/src/modules/auction/core/bots.js
+@@ -0,0 +1,168 @@
++import { RARITIES } from './pool.js';
++import { expectedValue, hiddenExpectedValue } from './public-info.js';
++
++const rarityIndex = rarity => RARITIES.indexOf(rarity);
++
++/**
++ * Engine opponents. Parameters are centers/ranges; every auction draws fresh values around them
++ * so a persona cannot be memorized. `pacing[r]` is the fraction of the gap to the target that is
++ * closed in round r+1 (0 = stays out of the auction that round).
++ */
++export const BOT_ROSTER = [
++  {
++    id: 'hargo', name: 'Hargo Blackwell', title: 'The Skinflint',
++    shading: [0.83, 0.93], noise: [0.10, 0.16], biasSigma: 0.06,
++    pacing: [0.25, 0.4, 0.55, 0.75, 1],
++    quotes: { win: 'Every chip counts. Mine, now.', lose: 'Overpriced. I told you all.' },
++  },
++  {
++    id: 'quillon', name: 'Madam Quillon', title: 'The Appraiser',
++    shading: [0.85, 0.93], noise: [0.03, 0.06], biasSigma: 0.03,
++    pacing: [0.3, 0.5, 0.7, 0.9, 1], surge: true,
++    quotes: { win: 'Exactly what it was worth. Almost.', lose: 'The valuation was sound. The paddle was slow.' },
++  },
++  {
++    id: 'gus', name: 'Gambit Gus', title: 'The High Roller',
++    shading: [0.80, 0.95], noise: [0.10, 0.16], biasSigma: 0.08,
++    pacing: [0.4, 0.55, 0.7, 0.85, 1],
++    sizeFever: [0.03, 0.08], rarityReaction: { minRarity: 'rare', boost: 0.06, cap: 0.04 },
++    quotes: { win: 'Fortune favors the loud!', lose: 'Next one, I go bigger.' },
++  },
++  {
++    id: 'vexa', name: 'Vexa Nightfall', title: 'The Sniper',
++    shading: [0.85, 1.0], noise: [0.08, 0.14], biasSigma: 0.06,
++    pacing: [0, 0, 0.15, 0.65, 1],
++    quotes: { win: 'Patience pays in the last breath.', lose: 'Too early. Or too late.' },
++  },
++  {
++    id: 'barnaby', name: 'Brick Barnaby', title: 'The Metronome',
++    shading: [0.88, 0.98], noise: [0.06, 0.10], biasSigma: 0.04,
++    pacing: [1, 1, 1, 1, 1], style: 'linear',
++    quotes: { win: 'One step at a time. Still got there.', lose: 'Steady. Not enough.' },
++  },
++  {
++    id: 'mirabelle', name: 'Lady Mirabelle', title: 'The Collector',
++    shading: [0.82, 0.94], noise: [0.07, 0.12], biasSigma: 0.06,
++    pacing: [0.3, 0.45, 0.65, 0.85, 1],
++    rarityReaction: { minRarity: 'legendary', boost: 0.25, cap: 0.04 }, commonWeight: 0.7,
++    quotes: { win: 'Only the rare things deserve a home.', lose: 'Common taste prevailed.' },
++  },
++  {
++    id: 'moss', name: 'Old Tobias Moss', title: 'The Cautious Oldtimer',
++    shading: [0.86, 0.96], noise: [0.05, 0.09], biasSigma: 0.04,
++    pacing: [0.3, 0.4, 0.6, 0.8, 1], conservatism: 0.5,
++    quotes: { win: 'Sixty years, and I still check twice.', lose: 'Better to walk away whole.' },
++  },
++  {
++    id: 'zippy', name: 'Zippy Zeal', title: 'The Wildcard',
++    shading: [0.6, 1.1], noise: [0.10, 0.20], biasSigma: 0.10,
++    pacing: [0.35, 0.5, 0.7, 0.9, 1],
++    quotes: { win: 'Who knew? Not me!', lose: 'Ha! Worth a shot!' },
++  },
++];
++
++const PERSONAS = new Map(BOT_ROSTER.map(p => [p.id, p]));
++
++export function createBotState(persona, rng, ctx, tier) {
++  const { config } = ctx;
++  const [bandMin, bandMax] = config.tiers[tier].valueBand;
++  const bandMid = (bandMin + bandMax) / 2;
++
++  return {
++    personaId: persona.id,
++    params: {
++      shading: rng.range(...persona.shading),
++      noise0: rng.range(...persona.noise),
++      bias: rng.normal() * persona.biasSigma,
++      sizeFever: persona.sizeFever ? rng.range(...persona.sizeFever) : 0,
++    },
++    cap: Math.round(bandMid * rng.range(...config.bots.bankrollMultiple)),
++    decisions: {},
++    lastEstimate: null,
++  };
++}
++
++function snapToGrid(value, opening, increment) {
++  return opening + Math.max(0, Math.floor((value - opening) / increment)) * increment;
++}
++
++/**
++ * Decide a bot's persistent bid for the current round. Uses ONLY the public snapshot, the bot's
++ * own parameters/luck and its own current bid. It never reads other seats' bids or hidden items.
++ * The decision is stored so a restart cannot reroll it.
++ */
++export function decideBotBid(ctx, seat, snapshot, rng) {
++  const bot = seat.bot;
++  const round = snapshot.round;
++  if (bot.decisions[round]) return bot.decisions[round].bid;
++
++  const { config, stats } = ctx;
++  const persona = PERSONAS.get(bot.personaId);
++  const tierCfg = config.tiers[snapshot.tier];
++  const { shading: baseShading, noise0, bias, sizeFever } = bot.params;
++  const revealedFraction = snapshot.revealed.length / snapshot.itemCount;
++
++  let base = expectedValue(snapshot, stats);
++
++  if (persona.rarityReaction) {
++    // Excited by high-rarity reveals, but never by more than `cap` of the base estimate.
++    const { minRarity, boost, cap } = persona.rarityReaction;
++    const minIdx = rarityIndex(minRarity);
++    let excited = 0;
++    for (const it of snapshot.revealed) {
++      if (rarityIndex(it.rarity) >= minIdx) excited += it.value;
++    }
++    base += Math.min(boost * excited, cap * base);
++  }
++  if (persona.commonWeight !== undefined) {
++    for (const it of snapshot.revealed) {
++      if (it.rarity === 'common') base -= (1 - persona.commonWeight) * it.value;
++    }
++  }
++  if (sizeFever > 0) {
++    for (const h of snapshot.hidden) {
++      if (h.w * h.h >= 9) base += sizeFever * stats.mean(snapshot.tier, h.w, h.h);
++    }
++  }
++
++  const sigma = noise0 * (1 - config.bots.noiseDecay * revealedFraction);
++  const noise = rng.normal() * sigma;
++  const luckAdjust = seat.luck * config.luck.chancePerPoint
++    * hiddenExpectedValue(snapshot, stats) * config.luck.valueSlope;
++  const estimate = base * (1 + bias + noise) + luckAdjust;
++
++  let shading = baseShading;
++  if (persona.conservatism) {
++    const expectedRevealed = snapshot.revealed.reduce((s, it) => s + stats.mean(snapshot.tier, it.w, it.h), 0);
++    if (expectedRevealed > 0) {
++      const ratio = snapshot.revealedValue / expectedRevealed;
++      if (ratio < 1) shading *= 1 - persona.conservatism * (1 - ratio);
++    }
++  }
++
++  const target = Math.min(estimate * shading, bot.cap);
++  const opening = tierCfg.openingBid;
++  const increment = tierCfg.minRaiseIncrement;
++  const current = seat.bid;
++  let bid = current;
++
++  if (target >= opening) {
++    if (persona.style === 'linear') {
++      // Metronome: the same-sized step every round, reaching the target in the final round.
++      const desired = snapToGrid(opening + (target - opening) * (round / config.rounds.total), opening, increment);
++      if (current === 0 ? desired >= opening : desired >= current + increment) bid = desired;
++    } else {
++      let pace = persona.pacing[round - 1];
++      if (persona.surge && bot.lastEstimate && estimate > bot.lastEstimate * 1.1) pace = Math.min(1, pace * 1.6);
++      if (pace > 0) {
++        const desired = current === 0 ? opening + (target - opening) * pace : current + (target - current) * pace;
++        const snapped = snapToGrid(desired, opening, increment);
++        if (current === 0 ? snapped >= opening : snapped >= current + increment) bid = snapped;
++      }
++    }
++  }
++
++  bot.decisions[round] = { estimate: Math.round(estimate), target: Math.round(target), bid };
++  bot.lastEstimate = estimate;
++  return bid;
++}
+diff --git a/src/modules/auction/core/calibration.js b/src/modules/auction/core/calibration.js
+new file mode 100644
+index 0000000..7beae52
+--- /dev/null
++++ b/src/modules/auction/core/calibration.js
+@@ -0,0 +1,28 @@
++import { generateBoard } from './board.js';
++import { buildPublicSnapshot, expectedValue } from './public-info.js';
++
++/**
++ * Measure how far the public expected value drifts from the true value of boards that survive the
++ * band / max-share rules. `suggested` is the valueCalibration to put in the tier config.
++ * Run this after changing the item table, rarity weights or value bands.
++ */
++export function measureCalibration(ctx, tier, { n = 1500, rng }) {
++  let sumExpected = 0;
++  let sumTrue = 0;
++
++  for (let i = 0; i < n; i++) {
++    const board = generateBoard({ tier, rng, ctx });
++    const snapshot = buildPublicSnapshot({ tier, round: 0, board }, ctx.pool);
++    sumExpected += expectedValue(snapshot, ctx.stats);
++    sumTrue += board.items.reduce((s, it) => s + ctx.pool.byId.get(it.itemId).value, 0);
++  }
++
++  const calibration = ctx.stats.calibration(tier);
++  const uncalibratedExpected = sumExpected / calibration;
++  return {
++    bias: sumExpected / sumTrue - 1,
++    meanExpected: sumExpected / n,
++    meanTrue: sumTrue / n,
++    suggested: Math.round((sumTrue / uncalibratedExpected) * 1000) / 1000,
++  };
++}
+diff --git a/src/modules/auction/core/config.js b/src/modules/auction/core/config.js
+new file mode 100644
+index 0000000..3833bdc
+--- /dev/null
++++ b/src/modules/auction/core/config.js
+@@ -0,0 +1,80 @@
++/**
++ * Auction configuration. Every number here is a starting point to be tuned with
++ * scripts/simulate-auction.js, not a final balance value.
++ */
++export const AUCTION_CONFIG = {
++  grid: { columns: 10, rows: 8, cellSize: 128, maxItemSide: 4 },
++
++  table: { seats: 6, joinWindowSeconds: 20, showBidderCount: false },
++
++  board: {
++    minItems: 14,
++    maxItems: 30,
++    maxAttempts: 2000,
++    maxItemShare: 0.5,
++    // Big footprints lean toward higher rarity, small ones toward lower (pool composition only).
++    sizeRarityBias: 1.0,
++    biasReferenceArea: 4,
++  },
++
++  rounds: {
++    total: 5,
++    revealCountdownSeconds: 10,
++    biddingCountdownSeconds: 30,
++    revealCumulative: [0.15, 0.30, 0.45, 0.60, 0.75],
++  },
++
++  tiers: {
++    bronze: {
++      valueBand: [300, 800],
++      valueCalibration: 0.912,
++      openingBid: 50,
++      minRaiseIncrement: 20,
++      rarityWeights: { common: 50, uncommon: 28, rare: 14, epic: 6, legendary: 1.7, mythic: 0.3 },
++    },
++    silver: {
++      valueBand: [800, 2400],
++      valueCalibration: 0.98,
++      openingBid: 150,
++      minRaiseIncrement: 50,
++      rarityWeights: { common: 17, uncommon: 23, rare: 28, epic: 19, legendary: 10, mythic: 3 },
++    },
++    gold: {
++      valueBand: [2400, 8000],
++      valueCalibration: 1,
++      openingBid: 500,
++      minRaiseIncrement: 150,
++      rarityWeights: { common: 2, uncommon: 4, rare: 10, epic: 28, legendary: 36, mythic: 20 },
++    },
++  },
++
++  earlyWin: {
++    multipliers: { 1: 1.8, 2: 1.3, 3: 1.15, 4: 1.07 },
++    // Second-bid stand-in when bids are still low (fraction of public expected value).
++    reserveFraction: 0.4,
++    // Early win also needs top >= floorFraction * public expected value, so ending the auction
++    // early can never be a cheap buy while bot bids are still climbing.
++    floorFraction: 0.95,
++  },
++
++  luck: { chancePerPoint: 0.04, maxSwaps: 2, valueSlope: 0.5 },
++
++  bots: { luckRange: [-3, 3], bankrollMultiple: [0.8, 1.6], noiseDecay: 0.6 },
++};
++
++function isPlainObject(v) {
++  return v !== null && typeof v === 'object' && !Array.isArray(v);
++}
++
++function deepMerge(base, overrides) {
++  const out = Array.isArray(base) ? [...base] : { ...base };
++  for (const [key, value] of Object.entries(overrides ?? {})) {
++    out[key] = isPlainObject(value) && isPlainObject(base[key]) ? deepMerge(base[key], value) : value;
++  }
++  return out;
++}
++
++/** Deep-merge overrides onto the default config (arrays are replaced, not merged). */
++export function createConfig(overrides = {}) {
++  return deepMerge(AUCTION_CONFIG, overrides);
++}
+diff --git a/src/modules/auction/core/engine.js b/src/modules/auction/core/engine.js
+new file mode 100644
+index 0000000..b78bb0f
+--- /dev/null
++++ b/src/modules/auction/core/engine.js
+@@ -0,0 +1,234 @@
++import { generateBoard, revealTargetCount } from './board.js';
++import { BOT_ROSTER, createBotState, decideBotBid } from './bots.js';
++import { applyFinalUnveil } from './luck.js';
++import { buildPublicSnapshot, expectedValue } from './public-info.js';
++
++/**
++ * Pure auction engine. No Discord, no database, no timers: callers drive the phases and persist
++ * `state` (plain JSON). Funds/hold accounting (ledger) is layered on top of the deltas returned
++ * by placeBid and the refunds/award returned by resolveAuction.
++ *
++ * Lifecycle: createAuction -> [startRound -> bids -> endBidding]x(1..5) -> resolveAuction.
++ */
++
++const fail = reason => ({ ok: false, reason });
++
++const byBidDesc = (a, b) => b.bid - a.bid || a.bidSeq - b.bidSeq;
++
++function rankedBidders(state) {
++  return state.seats.filter(s => s.bid > 0).sort(byBidDesc);
++}
++
++export function createAuction({ id, tier = 'bronze', humans = [], ctx, rng }) {
++  const { config } = ctx;
++  if (humans.length > config.table.seats) throw new Error('TOO_MANY_PLAYERS');
++
++  const botCount = config.table.seats - humans.length;
++  const personas = rng.shuffle(BOT_ROSTER).slice(0, botCount);
++  if (personas.length < botCount) throw new Error('NOT_ENOUGH_BOTS');
++
++  const board = generateBoard({ tier, rng, ctx });
++  const [luckMin, luckMax] = config.bots.luckRange;
++
++  const humanSeats = humans.map(h => ({
++    id: h.id, kind: 'human', name: h.name, luck: h.luck ?? 0, funds: h.funds, bid: 0, bidSeq: 0,
++  }));
++  const botSeats = personas.map(persona => {
++    const bot = createBotState(persona, rng, ctx, tier);
++    return {
++      id: `bot:${persona.id}`, kind: 'bot', name: persona.name,
++      luck: luckMin + rng.int(luckMax - luckMin + 1),
++      funds: bot.cap, bid: 0, bidSeq: 0, bot,
++    };
++  });
++
++  return {
++    id, tier, status: 'active', round: 0, phase: 'idle',
++    seats: [...humanSeats, ...botSeats],
++    board, bidSeq: 0, bids: [], earlyWin: null, result: null,
++  };
++}
++
++/** Reveal for the next round and open bidding. */
++export function startRound(ctx, state) {
++  const { config } = ctx;
++  if (state.result) throw new Error('AUCTION_SETTLED');
++  if (state.phase === 'bidding') throw new Error('ROUND_IN_PROGRESS');
++  if (state.round >= config.rounds.total) throw new Error('NO_MORE_ROUNDS');
++
++  state.round += 1;
++  const before = state.board.revealedCount;
++  state.board.revealedCount = Math.max(before, revealTargetCount(state.board, state.round, config));
++  state.phase = 'bidding';
++
++  return {
++    round: state.round,
++    newlyRevealed: state.board.revealOrder.slice(before, state.board.revealedCount),
++  };
++}
++
++export function placeBid(ctx, state, seatId, amount) {
++  if (state.phase !== 'bidding') return fail('not_bidding');
++  const seat = state.seats.find(s => s.id === seatId);
++  if (!seat) return fail('unknown_seat');
++  if (!Number.isInteger(amount) || amount <= 0) return fail('invalid_amount');
++
++  const tierCfg = ctx.config.tiers[state.tier];
++  if (seat.bid === 0) {
++    if (amount < tierCfg.openingBid) return fail('below_opening');
++  } else {
++    if (amount <= seat.bid) return fail('not_a_raise');
++    if (amount - seat.bid < tierCfg.minRaiseIncrement) return fail('below_increment');
++  }
++  if (amount > seat.funds) return fail('insufficient_funds');
++
++  const delta = amount - seat.bid;
++  seat.bid = amount;
++  seat.bidSeq = ++state.bidSeq;
++  state.bids.push({ seq: seat.bidSeq, seatId, amount, round: state.round });
++  return { ok: true, seq: seat.bidSeq, delta, amount };
++}
++
++/** Compute (once) and place every bot's bid for the current round, in random order. */
++export function runBotBids(ctx, state, rng) {
++  const snapshot = buildPublicSnapshot(state, ctx.pool);
++  const placed = [];
++
++  for (const seat of rng.shuffle(state.seats.filter(s => s.kind === 'bot'))) {
++    const amount = decideBotBid(ctx, seat, snapshot, rng);
++    if (amount > seat.bid) {
++      const res = placeBid(ctx, state, seat.id, amount);
++      if (res.ok) placed.push({ seatId: seat.id, ...res });
++    }
++  }
++  return placed;
++}
++
++export function evaluateEarlyWin(ctx, state) {
++  const { config, pool, stats } = ctx;
++  const ranked = rankedBidders(state);
++  if (ranked.length === 0) return { triggered: false };
++
++  const tierCfg = config.tiers[state.tier];
++  const multiplier = tierCfg.earlyWin?.multipliers?.[state.round] ?? config.earlyWin.multipliers[state.round];
++  if (multiplier === undefined) return { triggered: false };
++
++  const top = ranked[0].bid;
++  const second = ranked[1]?.bid ?? 0;
++  const expected = expectedValue(buildPublicSnapshot(state, pool), stats);
++  const reserve = config.earlyWin.reserveFraction * expected;
++  const floor = config.earlyWin.floorFraction * expected;
++
++  return {
++    triggered: top >= multiplier * Math.max(second, reserve) && top >= floor,
++    top, second, reserve, floor, multiplier,
++  };
++}
++
++/** Close bidding. Rounds 1-4 may end the auction early; round 5 always ends it. */
++export function endBidding(ctx, state) {
++  if (state.phase !== 'bidding') throw new Error('NOT_BIDDING');
++  state.phase = 'ended';
++
++  if (state.round >= ctx.config.rounds.total) return { done: true, reason: 'final_round' };
++
++  const early = evaluateEarlyWin(ctx, state);
++  if (early.triggered) {
++    state.earlyWin = { round: state.round, top: early.top, second: early.second, reserve: early.reserve };
++    return { done: true, reason: 'early_win', ...early };
++  }
++  return { done: false };
++}
++
++/**
++ * Determine the winner, run Final Unveil with the winner's Luck, and build the settlement.
++ * Idempotent: a settled auction returns the stored result and never rerolls anything.
++ */
++export function resolveAuction(ctx, state, rng) {
++  if (state.result) return state.result;
++
++  const { config, pool } = ctx;
++  const ranked = rankedBidders(state);
++  const winnerSeat = ranked[0] ?? null;
++
++  const swaps = applyFinalUnveil({ state, pool, rng, config, luck: winnerSeat?.luck ?? 0 });
++
++  const items = state.board.items.map(it => ({ idx: it.idx, itemId: it.finalItemId, originalItemId: it.itemId }));
++  const totalValue = items.reduce((s, it) => s + pool.byId.get(it.itemId).value, 0);
++  const winnerIsHuman = winnerSeat?.kind === 'human';
++
++  const award = [];
++  if (winnerIsHuman) {
++    const counts = new Map();
++    for (const it of items) counts.set(it.itemId, (counts.get(it.itemId) ?? 0) + 1);
++    for (const [itemId, quantity] of counts) award.push({ itemId, quantity });
++  }
++
++  state.result = {
++    outcome: winnerSeat ? 'winner' : 'no_winner',
++    reason: state.earlyWin ? 'early_win' : 'final_round',
++    round: state.round,
++    winner: winnerSeat ? { seatId: winnerSeat.id, kind: winnerSeat.kind, name: winnerSeat.name, price: winnerSeat.bid } : null,
++    payment: winnerIsHuman ? { seatId: winnerSeat.id, amount: winnerSeat.bid } : null,
++    refunds: state.seats
++      .filter(s => s.kind === 'human' && s.bid > 0 && s !== winnerSeat)
++      .map(s => ({ seatId: s.id, amount: s.bid })),
++    award,
++    discarded: !winnerIsHuman,
++    items,
++    totalValue,
++    swaps,
++    bids: state.seats.map(s => ({ seatId: s.id, name: s.name, kind: s.kind, amount: s.bid, seq: s.bidSeq })),
++  };
++  state.status = 'settled';
++  state.phase = 'settled';
++  return state.result;
++}
++
++/**
++ * What one viewer may see. Hidden items expose footprint only; other seats' bids and Luck are
++ * never included before settlement; bot internals are never included at all.
++ */
++export function getPublicView(ctx, state, viewerId) {
++  const { config, pool } = ctx;
++  const snapshot = buildPublicSnapshot(state, pool);
++  const revealed = new Map(snapshot.revealed.map(it => [it.idx, it]));
++  const viewer = state.seats.find(s => s.id === viewerId);
++
++  const view = {
++    id: state.id,
++    tier: state.tier,
++    status: state.status,
++    round: state.round,
++    phase: state.phase,
++    board: {
++      cols: state.board.cols,
++      rows: state.board.rows,
++      items: state.board.items.map(it => {
++        const known = revealed.get(it.idx);
++        const base = { idx: it.idx, x: it.x, y: it.y, w: it.w, h: it.h, revealed: Boolean(known) };
++        return known
++          ? { ...base, item: { id: known.id, name: known.name, rarity: known.rarity, value: known.value } }
++          : base;
++      }),
++    },
++    revealedValue: snapshot.revealedValue,
++    seats: state.seats.map(s => ({ id: s.id, name: s.name, kind: s.kind })),
++    you: viewer ? { bid: viewer.bid, luck: viewer.luck, funds: viewer.funds } : null,
++  };
++
++  if (config.table.showBidderCount) view.bidders = state.seats.filter(s => s.bid > 0).length;
++
++  if (state.result) {
++    const r = state.result;
++    view.result = {
++      outcome: r.outcome, reason: r.reason, round: r.round, winner: r.winner,
++      totalValue: r.totalValue, bids: r.bids,
++      items: r.items.map(it => {
++        const def = pool.byId.get(it.itemId);
++        return { idx: it.idx, id: def.id, name: def.name, rarity: def.rarity, value: def.value };
++      }),
++    };
++  }
++  return view;
++}
+diff --git a/src/modules/auction/core/luck.js b/src/modules/auction/core/luck.js
+new file mode 100644
+index 0000000..029232d
+--- /dev/null
++++ b/src/modules/auction/core/luck.js
+@@ -0,0 +1,42 @@
++import { RARITIES, sizeKey } from './pool.js';
++
++/**
++ * Final Unveil: reveal every remaining item, applying the winner's Luck first.
++ * - Only still-hidden items can change; revealed items, layout and footprints never do.
++ * - A swap exchanges the item's identity for another definition with the SAME footprint, one
++ *   rarity step up (luck > 0) or down (luck < 0). Item values never change, only which
++ *   definition sits in the slot.
++ * Returns the list of swaps so the caller can persist it before awarding anything.
++ */
++export function applyFinalUnveil({ state, pool, rng, config, luck }) {
++  const board = state.board;
++  const swaps = [];
++  const hiddenIdx = board.revealOrder.slice(board.revealedCount);
++  const chance = config.luck.chancePerPoint * Math.abs(luck);
++
++  for (const idx of hiddenIdx) {
++    const item = board.items[idx];
++    item.finalItemId = item.itemId;
++
++    if (luck === 0 || swaps.length >= config.luck.maxSwaps) continue;
++    if (rng.float() >= chance) continue;
++
++    const direction = luck > 0 ? 1 : -1;
++    const current = pool.byId.get(item.itemId);
++    const rarityMap = pool.bySize.get(sizeKey(item.w, item.h));
++
++    for (let r = RARITIES.indexOf(current.rarity) + direction; r >= 0 && r < RARITIES.length; r += direction) {
++      const candidates = rarityMap.get(RARITIES[r]);
++      if (candidates && candidates.length > 0) {
++        const replacement = rng.pick(candidates);
++        item.finalItemId = replacement.id;
++        swaps.push({ idx, from: item.itemId, to: replacement.id });
++        break;
++      }
++    }
++  }
++
++  for (const item of board.items) item.finalItemId ??= item.itemId;
++  board.revealedCount = board.items.length;
++  return swaps;
++}
+diff --git a/src/modules/auction/core/pool.js b/src/modules/auction/core/pool.js
+new file mode 100644
+index 0000000..68bdfdf
+--- /dev/null
++++ b/src/modules/auction/core/pool.js
+@@ -0,0 +1,126 @@
++import { AUCTION_CONFIG } from './config.js';
++
++export const RARITIES = Object.freeze(['common', 'uncommon', 'rare', 'epic', 'legendary', 'mythic']);
++
++export const RARITY_BASE_VALUE = Object.freeze({
++  common: 8,
++  uncommon: 18,
++  rare: 40,
++  epic: 90,
++  legendary: 200,
++  mythic: 450,
++});
++
++const VARIANTS = [
++  { suffix: 'a', factor: 0.9 },
++  { suffix: 'b', factor: 1.1 },
++];
++
++export const sizeKey = (w, h) => `${w}x${h}`;
++
++/**
++ * Placeholder item pool: every footprint (1..maxSide x 1..maxSide) x every rarity x 2 variants.
++ * Value is fixed per definition and driven by rarity only. Replace with authored definitions
++ * later; the engine only relies on the shape returned here.
++ */
++export function buildPlaceholderPool(maxSide = AUCTION_CONFIG.grid.maxItemSide) {
++  const definitions = [];
++  const byId = new Map();
++  const bySize = new Map();
++
++  for (let w = 1; w <= maxSide; w++) {
++    for (let h = 1; h <= maxSide; h++) {
++      const rarityMap = new Map();
++      bySize.set(sizeKey(w, h), rarityMap);
++
++      for (const rarity of RARITIES) {
++        const list = [];
++        for (const { suffix, factor } of VARIANTS) {
++          const id = `${rarity}_${sizeKey(w, h)}_${suffix}`;
++          const def = Object.freeze({
++            id,
++            name: `${rarity[0].toUpperCase()}${rarity.slice(1)} Relic ${w}×${h}${suffix.toUpperCase()}`,
++            image: `items/images/${id}.png`,
++            value: Math.round(RARITY_BASE_VALUE[rarity] * factor),
++            rarity,
++            width: w,
++            height: h,
++            renderMode: 'image',
++          });
++          definitions.push(def);
++          byId.set(id, def);
++          list.push(def);
++        }
++        rarityMap.set(rarity, list);
++      }
++    }
++  }
++
++  return { definitions, byId, bySize, maxSide };
++}
++
++/** Every footprint must offer at least 2 rarities so Luck can swap within a footprint. */
++export function validatePool(pool) {
++  const errors = [];
++  for (let w = 1; w <= pool.maxSide; w++) {
++    for (let h = 1; h <= pool.maxSide; h++) {
++      const rarityMap = pool.bySize.get(sizeKey(w, h));
++      const available = rarityMap ? [...rarityMap.values()].filter(list => list.length > 0).length : 0;
++      if (available < 2) errors.push(`footprint ${sizeKey(w, h)} has ${available} rarities (need >= 2)`);
++    }
++  }
++  return errors;
++}
++
++/**
++ * Rarity weights and mean value per (tier, footprint), derived from the pool and config.
++ * This is "public knowledge" about the pool distribution: bots and the early-win reserve use it,
++ * never the identity of hidden items.
++ */
++export function createPoolStats(pool, config) {
++  const weightCache = new Map();
++  const meanCache = new Map();
++  const maxArea = config.grid.maxItemSide ** 2;
++  const refArea = config.board.biasReferenceArea;
++
++  function weights(tier, w, h) {
++    const key = `${tier}:${sizeKey(w, h)}`;
++    if (weightCache.has(key)) return weightCache.get(key);
++
++    const base = config.tiers[tier].rarityWeights;
++    const scale = (w * h - refArea) / (maxArea - refArea);
++    const raw = RARITIES.map((rarity, i) => {
++      const bias = Math.exp(config.board.sizeRarityBias * scale * (i - 2.5) / 2.5);
++      return (base[rarity] ?? 0) * bias;
++    });
++    const total = raw.reduce((s, x) => s + x, 0);
++    const normalized = raw.map(x => x / total);
++    weightCache.set(key, normalized);
++    return normalized;
++  }
++
++  function mean(tier, w, h) {
++    const key = `${tier}:${sizeKey(w, h)}`;
++    if (meanCache.has(key)) return meanCache.get(key);
++
++    const p = weights(tier, w, h);
++    const rarityMap = pool.bySize.get(sizeKey(w, h));
++    let total = 0;
++    RARITIES.forEach((rarity, i) => {
++      const defs = rarityMap.get(rarity);
++      const avg = defs.reduce((s, d) => s + d.value, 0) / defs.length;
++      total += p[i] * avg;
++    });
++    meanCache.set(key, total);
++    return total;
++  }
++
++  /** Corrects the pool mean for boards rejected by the value band / max-share rules. */
++  const calibration = tier => config.tiers[tier].valueCalibration ?? 1;
++
++  return { weights, mean, calibration };
++}
++
++export function createAuctionContext(config = AUCTION_CONFIG, pool = buildPlaceholderPool(config.grid.maxItemSide)) {
++  return { config, pool, stats: createPoolStats(pool, config) };
++}
+diff --git a/src/modules/auction/core/public-info.js b/src/modules/auction/core/public-info.js
+new file mode 100644
+index 0000000..192d249
+--- /dev/null
++++ b/src/modules/auction/core/public-info.js
+@@ -0,0 +1,47 @@
++/**
++ * Public snapshot of an auction: everything a player can legitimately know.
++ * Hidden items contribute footprint only. Bots and the early-win reserve are fed this
++ * snapshot and nothing else, so they cannot leak or exploit hidden values.
++ */
++export function buildPublicSnapshot(state, pool) {
++  const revealedIdx = new Set(state.board.revealOrder.slice(0, state.board.revealedCount));
++  const revealed = [];
++  const hidden = [];
++
++  for (const item of state.board.items) {
++    if (revealedIdx.has(item.idx)) {
++      const def = pool.byId.get(item.finalItemId ?? item.itemId);
++      revealed.push({
++        idx: item.idx,
++        w: item.w,
++        h: item.h,
++        id: def.id,
++        name: def.name,
++        rarity: def.rarity,
++        value: def.value,
++      });
++    } else {
++      hidden.push({ idx: item.idx, w: item.w, h: item.h });
++    }
++  }
++
++  return {
++    tier: state.tier,
++    round: state.round,
++    itemCount: state.board.items.length,
++    revealed,
++    hidden,
++    revealedValue: revealed.reduce((s, it) => s + it.value, 0),
++  };
++}
++
++/** Sum of revealed values plus the pool mean for every still-hidden footprint. */
++export function expectedValue(snapshot, stats) {
++  return snapshot.revealedValue + hiddenExpectedValue(snapshot, stats);
++}
++
++export function hiddenExpectedValue(snapshot, stats) {
++  let total = 0;
++  for (const h of snapshot.hidden) total += stats.mean(snapshot.tier, h.w, h.h);
++  return total * stats.calibration(snapshot.tier);
++}
+diff --git a/src/modules/auction/core/rng.js b/src/modules/auction/core/rng.js
+new file mode 100644
+index 0000000..de7c7a5
+--- /dev/null
++++ b/src/modules/auction/core/rng.js
+@@ -0,0 +1,66 @@
++import { randomInt } from 'node:crypto';
++
++// crypto.randomInt allows a range of at most 2^48 - 1.
++const MAX_RANGE = 2 ** 48 - 1;
++
++function mulberry32(seed) {
++  let a = seed >>> 0;
++  return () => {
++    a = (a + 0x6D2B79F5) >>> 0;
++    let t = a;
++    t = Math.imul(t ^ (t >>> 15), t | 1);
++    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
++    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
++  };
++}
++
++function hashSeed(seed) {
++  if (typeof seed === 'number') return seed >>> 0;
++  let h = 2166136261;
++  for (const ch of String(seed)) {
++    h ^= ch.charCodeAt(0);
++    h = Math.imul(h, 16777619);
++  }
++  return h >>> 0;
++}
++
++/**
++ * Random source used by the whole engine. Without a seed it is crypto-backed (production);
++ * with a seed it is deterministic (tests and balancing simulations only).
++ */
++export function createRng(seed) {
++  const seeded = seed !== undefined && seed !== null;
++  const next = seeded ? mulberry32(hashSeed(seed)) : () => randomInt(0, MAX_RANGE) / MAX_RANGE;
++
++  const rng = {
++    float: () => next(),
++    int: n => Math.floor(next() * n),
++    range: (lo, hi) => lo + next() * (hi - lo),
++    pick: arr => arr[Math.floor(next() * arr.length)],
++    shuffle(arr) {
++      const copy = [...arr];
++      for (let i = copy.length - 1; i > 0; i--) {
++        const j = Math.floor(next() * (i + 1));
++        [copy[i], copy[j]] = [copy[j], copy[i]];
++      }
++      return copy;
++    },
++    /** Index chosen proportionally to weights. */
++    weighted(weights) {
++      const total = weights.reduce((s, w) => s + w, 0);
++      let r = next() * total;
++      for (let i = 0; i < weights.length; i++) {
++        r -= weights[i];
++        if (r < 0) return i;
++      }
++      return weights.length - 1;
++    },
++    /** Standard normal via Box-Muller. */
++    normal() {
++      const u = 1 - next();
++      const v = next();
++      return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
++    },
++  };
++  return rng;
++}
+diff --git a/tests/auction-engine.test.js b/tests/auction-engine.test.js
+new file mode 100644
+index 0000000..94e2204
+--- /dev/null
++++ b/tests/auction-engine.test.js
+@@ -0,0 +1,466 @@
++import { describe, it, expect } from 'vitest';
++import { createConfig } from '../src/modules/auction/core/config.js';
++import { createRng } from '../src/modules/auction/core/rng.js';
++import { RARITIES, createAuctionContext, validatePool, sizeKey } from '../src/modules/auction/core/pool.js';
++import { generateBoard, validateBoard } from '../src/modules/auction/core/board.js';
++import { BOT_ROSTER } from '../src/modules/auction/core/bots.js';
++import { applyFinalUnveil } from '../src/modules/auction/core/luck.js';
++import { measureCalibration } from '../src/modules/auction/core/calibration.js';
++import {
++  createAuction, startRound, placeBid, runBotBids, endBidding, evaluateEarlyWin, resolveAuction, getPublicView,
++} from '../src/modules/auction/core/engine.js';
++
++const ctx = createAuctionContext();
++const TIERS = Object.keys(ctx.config.tiers);
++const human = (id = 'u1', luck = 0, funds = 100000) => ({ id, name: `Player ${id}`, luck, funds });
++const newAuction = (seed, { tier = 'bronze', humans = [human()], context = ctx } = {}) => {
++  const rng = createRng(seed);
++  return { rng, state: createAuction({ id: `a-${seed}`, tier, humans, ctx: context, rng }) };
++};
++const totalValue = (board, c = ctx) => board.items.reduce((s, it) => s + c.pool.byId.get(it.itemId).value, 0);
++
++describe('item pool', () => {
++  it('covers every footprint 1..4 x 1..4 with at least two rarities and unique ids', () => {
++    expect(validatePool(ctx.pool)).toEqual([]);
++    expect(ctx.pool.bySize.size).toBe(16);
++    expect(new Set(ctx.pool.definitions.map(d => d.id)).size).toBe(ctx.pool.definitions.length);
++  });
++
++  it('value is driven by rarity and increases with rarity tier', () => {
++    const mean = r => {
++      const defs = ctx.pool.definitions.filter(d => d.rarity === r);
++      return defs.reduce((s, d) => s + d.value, 0) / defs.length;
++    };
++    const means = RARITIES.map(mean);
++    for (let i = 1; i < means.length; i++) expect(means[i]).toBeGreaterThan(means[i - 1]);
++    // footprint is not a pricing factor: same rarity, different footprint, same value
++    expect(ctx.pool.byId.get('epic_4x4_a').value).toBe(ctx.pool.byId.get('epic_1x1_a').value);
++  });
++});
++
++describe('board generation', () => {
++  for (const tier of TIERS) {
++    it(`${tier}: valid, fully covered, inside its value band, no dominant item`, () => {
++      const [bandMin, bandMax] = ctx.config.tiers[tier].valueBand;
++      const rng = createRng(`board:${tier}`);
++      for (let i = 0; i < 60; i++) {
++        const board = generateBoard({ tier, rng, ctx });
++        expect(validateBoard(board, ctx)).toEqual([]);
++        expect(board.cols).toBe(10);
++        expect(board.rows).toBe(8);
++        expect(board.items.length).toBeGreaterThanOrEqual(ctx.config.board.minItems);
++        expect(board.items.length).toBeLessThanOrEqual(ctx.config.board.maxItems);
++        const total = totalValue(board);
++        expect(total).toBeGreaterThanOrEqual(bandMin);
++        expect(total).toBeLessThanOrEqual(bandMax);
++        const largest = Math.max(...board.items.map(it => ctx.pool.byId.get(it.itemId).value));
++        expect(largest / total).toBeLessThanOrEqual(ctx.config.board.maxItemShare);
++      }
++    });
++  }
++
++  it('produces both landscape and portrait footprints, none larger than 4', () => {
++    const rng = createRng('shapes');
++    const seen = new Set();
++    for (let i = 0; i < 80; i++) {
++      for (const it of generateBoard({ tier: 'bronze', rng, ctx }).items) seen.add(sizeKey(it.w, it.h));
++    }
++    expect(seen.has('3x2') && seen.has('2x3')).toBe(true);
++    expect(seen.has('4x1') && seen.has('1x4')).toBe(true);
++    for (const key of seen) {
++      const [w, h] = key.split('x').map(Number);
++      expect(Math.max(w, h)).toBeLessThanOrEqual(4);
++    }
++  });
++
++  it('is deterministic for a seed', () => {
++    const a = generateBoard({ tier: 'silver', rng: createRng('same'), ctx });
++    const b = generateBoard({ tier: 'silver', rng: createRng('same'), ctx });
++    expect(a).toEqual(b);
++  });
++});
++
++describe('table and rounds', () => {
++  it('fills empty seats with unique bots and keeps humans', () => {
++    const { state } = newAuction('seats', { humans: [human('a'), human('b')] });
++    expect(state.seats).toHaveLength(6);
++    expect(state.seats.filter(s => s.kind === 'human')).toHaveLength(2);
++    const bots = state.seats.filter(s => s.kind === 'bot');
++    expect(bots).toHaveLength(4);
++    expect(new Set(bots.map(b => b.name)).size).toBe(4);
++    expect(new Set(BOT_ROSTER.map(b => b.name)).size).toBe(BOT_ROSTER.length);
++    for (const b of bots) expect(Math.abs(b.luck)).toBeLessThanOrEqual(3);
++  });
++
++  it('rejects more humans than seats', () => {
++    const humans = Array.from({ length: 7 }, (_, i) => human(`h${i}`));
++    expect(() => createAuction({ id: 'x', humans, ctx, rng: createRng(1) })).toThrow('TOO_MANY_PLAYERS');
++  });
++
++  it('reveals progressively and always leaves items for the Final Unveil', () => {
++    const { state } = newAuction('reveal');
++    const n = state.board.items.length;
++    let prev = 0;
++    for (let r = 1; r <= 5; r++) {
++      const { newlyRevealed } = startRound(ctx, state);
++      expect(newlyRevealed.length).toBeGreaterThanOrEqual(1);
++      expect(state.board.revealedCount).toBeGreaterThan(prev);
++      expect(state.board.revealedCount).toBeLessThanOrEqual(n - 1);
++      prev = state.board.revealedCount;
++      endBidding(ctx, state);
++    }
++    expect(n - state.board.revealedCount).toBeGreaterThanOrEqual(1);
++  });
++});
++
++describe('hidden bidding', () => {
++  it('validates opening, raise, increment, funds, phase and seat', () => {
++    const { state } = newAuction('bids', { humans: [human('u1', 0, 400)] });
++    const { openingBid, minRaiseIncrement } = ctx.config.tiers.bronze;
++    expect(placeBid(ctx, state, 'u1', openingBid)).toMatchObject({ ok: false, reason: 'not_bidding' });
++
++    startRound(ctx, state);
++    expect(placeBid(ctx, state, 'nobody', openingBid).reason).toBe('unknown_seat');
++    expect(placeBid(ctx, state, 'u1', 1.5).reason).toBe('invalid_amount');
++    expect(placeBid(ctx, state, 'u1', openingBid - 1).reason).toBe('below_opening');
++    expect(placeBid(ctx, state, 'u1', 401).reason).toBe('insufficient_funds');
++
++    const first = placeBid(ctx, state, 'u1', openingBid);
++    expect(first).toMatchObject({ ok: true, delta: openingBid, amount: openingBid });
++    expect(placeBid(ctx, state, 'u1', openingBid).reason).toBe('not_a_raise');
++    expect(placeBid(ctx, state, 'u1', openingBid - 10).reason).toBe('not_a_raise');
++    expect(placeBid(ctx, state, 'u1', openingBid + minRaiseIncrement - 1).reason).toBe('below_increment');
++
++    const raise = placeBid(ctx, state, 'u1', openingBid + minRaiseIncrement);
++    expect(raise.ok).toBe(true);
++    expect(raise.delta).toBe(minRaiseIncrement); // only the difference is held, not the sum
++    expect(raise.seq).toBeGreaterThan(first.seq);
++  });
++
++  it('keeps a bid across rounds and never shows it to anyone else', () => {
++    const { state, rng } = newAuction('persist');
++    startRound(ctx, state);
++    placeBid(ctx, state, 'u1', 100);
++    runBotBids(ctx, state, rng);
++    endBidding(ctx, state);
++    if (state.result) return;
++    startRound(ctx, state);
++    expect(state.seats.find(s => s.id === 'u1').bid).toBe(100);
++  });
++
++  it('breaks ties by who reached the amount first', () => {
++    const { state, rng } = newAuction('tie', { humans: [human('a'), human('b')] });
++    startRound(ctx, state);
++    placeBid(ctx, state, 'b', 300);
++    placeBid(ctx, state, 'a', 300);
++    endBidding(ctx, state);
++    for (const s of state.seats.filter(x => x.kind === 'bot')) s.bid = 0;
++    const result = resolveAuction(ctx, state, rng);
++    expect(result.winner.seatId).toBe('b');
++  });
++});
++
++describe('early win', () => {
++  function biddingState(seed, round) {
++    const { state, rng } = newAuction(seed, { humans: [human('a'), human('b')] });
++    startRound(ctx, state);
++    state.round = round;
++    return { state, rng };
++  }
++
++  it('needs the ratio over max(second, reserve) and the floor over expected value', () => {
++    const { state } = biddingState('ew1', 3);
++    const bots = state.seats.filter(s => s.kind === 'bot');
++    bots.forEach(b => { b.bid = 0; });
++
++    const probe = evaluateEarlyWin(ctx, { ...state, seats: state.seats.map(s => ({ ...s, bid: s.id === 'a' ? 10 : 0 })) });
++    const { reserve, floor, multiplier } = probe;
++    expect(reserve).toBeGreaterThan(0);
++
++    const run = (top, second) => {
++      state.seats.find(s => s.id === 'a').bid = top;
++      state.seats.find(s => s.id === 'b').bid = second;
++      return evaluateEarlyWin(ctx, state).triggered;
++    };
++    const comfortably = Math.ceil(Math.max(multiplier * Math.max(reserve, 1), floor) * 1.05);
++    expect(run(comfortably, 0)).toBe(true);
++    // cheap lead below the floor must not end the auction (no cheap buy while bots are low)
++    expect(run(Math.floor(floor * 0.5), 0)).toBe(false);
++    // a strong second bid blocks the ratio condition
++    expect(run(comfortably, Math.ceil(comfortably / multiplier) + 10)).toBe(false);
++  });
++
++  it('never triggers with no bids and never in round 5', () => {
++    const { state } = biddingState('ew2', 2);
++    state.seats.forEach(s => { s.bid = 0; });
++    expect(evaluateEarlyWin(ctx, state).triggered).toBe(false);
++
++    state.round = 5;
++    state.seats.find(s => s.id === 'a').bid = 10 ** 7;
++    expect(endBidding(ctx, state)).toEqual({ done: true, reason: 'final_round' });
++  });
++
++  it('records the early win and settles it', () => {
++    const { state, rng } = biddingState('ew3', 2);
++    state.seats.forEach(s => { s.bid = 0; });
++    state.seats.find(s => s.id === 'a').bid = 10 ** 6;
++    const end = endBidding(ctx, state);
++    expect(end).toMatchObject({ done: true, reason: 'early_win' });
++    const result = resolveAuction(ctx, state, rng);
++    expect(result.reason).toBe('early_win');
++    expect(result.winner.seatId).toBe('a');
++  });
++});
++
++describe('information hiding', () => {
++  it('public view never exposes hidden items, other bids, other luck or bot internals', () => {
++    const { state, rng } = newAuction('view');
++    startRound(ctx, state);
++    placeBid(ctx, state, 'u1', 150);
++    runBotBids(ctx, state, rng);
++
++    const view = getPublicView(ctx, state, 'u1');
++    const json = JSON.stringify(view);
++    const revealedIds = new Set(view.board.items.filter(i => i.revealed).map(i => i.item.id));
++    const hidden = view.board.items.filter(i => !i.revealed);
++    expect(hidden.length).toBeGreaterThan(0);
++
++    for (const it of state.board.items) {
++      const def = ctx.pool.byId.get(it.itemId);
++      if (!revealedIds.has(def.id)) {
++        expect(json).not.toContain(def.id);
++        expect(json).not.toContain(def.name);
++      }
++    }
++    for (const h of hidden) expect(Object.keys(h).sort()).toEqual(['h', 'idx', 'revealed', 'w', 'x', 'y']);
++
++    expect(view.you).toEqual({ bid: 150, luck: 0, funds: 100000 });
++    expect(json).not.toContain('"decisions"');
++    expect(json).not.toContain('"params"');
++    expect(json).not.toContain('"cap"');
++    for (const s of view.seats) expect(s).not.toHaveProperty('bid');
++    expect(view.result).toBeUndefined();
++  });
++
++  it('opens every bid and the final board only after settlement', () => {
++    const { state, rng } = newAuction('view2');
++    for (let r = 1; r <= 5; r++) {
++      startRound(ctx, state);
++      runBotBids(ctx, state, rng);
++      if (endBidding(ctx, state).done) break;
++    }
++    resolveAuction(ctx, state, rng);
++    const view = getPublicView(ctx, state, 'u1');
++    expect(view.result.bids).toHaveLength(6);
++    expect(view.board.items.every(i => i.revealed)).toBe(true);
++    expect(view.result.items).toHaveLength(state.board.items.length);
++  });
++});
++
++describe('bots use public information only', () => {
++  function twinStates(seed) {
++    const { state } = newAuction(seed, { humans: [human('a')] });
++    startRound(ctx, state);
++    startRound({ ...ctx }, Object.assign(state, { phase: 'ended' })); // reveal more before comparing
++    const twin = structuredClone(state);
++    return { state, twin };
++  }
++
++  it('decisions do not change when hidden item identities change', () => {
++    const { state, twin } = twinStates('hidden-twin');
++    const hiddenIdx = twin.board.revealOrder.slice(twin.board.revealedCount);
++    expect(hiddenIdx.length).toBeGreaterThan(0);
++    for (const idx of hiddenIdx) {
++      const it = twin.board.items[idx];
++      const alt = ctx.pool.bySize.get(sizeKey(it.w, it.h)).get('mythic')[1];
++      it.itemId = alt.id; // same footprint, wildly different (hidden) value
++    }
++
++    runBotBids(ctx, state, createRng('decide'));
++    runBotBids(ctx, twin, createRng('decide'));
++    expect(twin.seats.map(s => s.bid)).toEqual(state.seats.map(s => s.bid));
++  });
++
++  it('decisions do not change when a human bids differently', () => {
++    const { state, twin } = twinStates('bid-twin');
++    placeBid(ctx, twin, 'a', 5000);
++
++    runBotBids(ctx, state, createRng('decide2'));
++    runBotBids(ctx, twin, createRng('decide2'));
++    const botBids = s => s.seats.filter(x => x.kind === 'bot').map(x => x.bid);
++    expect(botBids(twin)).toEqual(botBids(state));
++  });
++
++  it('persists decisions so repeating a round never rerolls or re-bids', () => {
++    const { state, rng } = newAuction('persist-bots');
++    startRound(ctx, state);
++    const first = runBotBids(ctx, state, rng);
++    expect(first.length).toBeGreaterThan(0);
++    const snapshot = state.seats.map(s => s.bid);
++    const again = runBotBids(ctx, state, createRng('other seed'));
++    expect(again).toEqual([]);
++    expect(state.seats.map(s => s.bid)).toEqual(snapshot);
++  });
++
++  it('bot bids never decrease and never exceed their bankroll', () => {
++    const { state, rng } = newAuction('monotonic');
++    const history = new Map();
++    for (let r = 1; r <= 5; r++) {
++      startRound(ctx, state);
++      runBotBids(ctx, state, rng);
++      for (const s of state.seats.filter(x => x.kind === 'bot')) {
++        expect(s.bid).toBeGreaterThanOrEqual(history.get(s.id) ?? 0);
++        expect(s.bid).toBeLessThanOrEqual(s.bot.cap);
++        history.set(s.id, s.bid);
++      }
++      if (endBidding(ctx, state).done) break;
++    }
++  });
++});
++
++describe('final unveil and luck', () => {
++  const sureLuck = createAuctionContext(createConfig({ luck: { chancePerPoint: 1, maxSwaps: 99 } }));
++
++  function stateWithHidden(seed, c) {
++    const rng = createRng(seed);
++    const state = createAuction({ id: seed, tier: 'gold', humans: [human()], ctx: c, rng });
++    startRound(c, state);
++    return { state, rng };
++  }
++
++  it('zero luck changes nothing and reveals everything', () => {
++    const { state, rng } = stateWithHidden('luck0', sureLuck);
++    const before = state.board.items.map(i => i.itemId);
++    const swaps = applyFinalUnveil({ state, pool: sureLuck.pool, rng, config: sureLuck.config, luck: 0 });
++    expect(swaps).toEqual([]);
++    expect(state.board.items.map(i => i.finalItemId)).toEqual(before);
++    expect(state.board.revealedCount).toBe(state.board.items.length);
++  });
++
++  for (const [label, luck, dir] of [['positive', 3, 1], ['negative', -3, -1]]) {
++    it(`${label} luck swaps only hidden items, within the same footprint, one rarity step`, () => {
++      const { state, rng } = stateWithHidden(`luck${luck}`, sureLuck);
++      const revealedBefore = state.board.revealOrder.slice(0, state.board.revealedCount);
++      const hiddenBefore = new Set(state.board.revealOrder.slice(state.board.revealedCount));
++      const original = state.board.items.map(i => i.itemId);
++
++      const swaps = applyFinalUnveil({ state, pool: sureLuck.pool, rng, config: sureLuck.config, luck });
++      expect(swaps.length).toBeGreaterThan(0);
++
++      for (const swap of swaps) {
++        expect(hiddenBefore.has(swap.idx)).toBe(true);
++        const from = sureLuck.pool.byId.get(swap.from);
++        const to = sureLuck.pool.byId.get(swap.to);
++        expect([to.width, to.height]).toEqual([from.width, from.height]);
++        const step = RARITIES.indexOf(to.rarity) - RARITIES.indexOf(from.rarity);
++        expect(Math.sign(step)).toBe(dir);
++        expect(Math.abs(step)).toBeGreaterThanOrEqual(1);
++        // an item's value belongs to its definition and is untouched
++        expect(sureLuck.pool.byId.get(swap.from).value).toBe(from.value);
++      }
++      for (const idx of revealedBefore) expect(state.board.items[idx].finalItemId).toBe(original[idx]);
++      expect(validateBoard({ ...state.board, items: state.board.items.map(i => ({ ...i, itemId: i.finalItemId })) }, sureLuck)).toEqual([]);
++    });
++  }
++
++  it('respects maxSwaps', () => {
++    const capped = createAuctionContext(createConfig({ luck: { chancePerPoint: 1, maxSwaps: 2 } }));
++    const { state, rng } = stateWithHidden('cap', capped);
++    const swaps = applyFinalUnveil({ state, pool: capped.pool, rng, config: capped.config, luck: 3 });
++    expect(swaps.length).toBeLessThanOrEqual(2);
++  });
++});
++
++describe('settlement', () => {
++  function play(seed, { humans = [human()], bids } = {}) {
++    const { state, rng } = newAuction(seed, { humans });
++    for (let r = 1; r <= 5; r++) {
++      startRound(ctx, state);
++      if (r === 1 && bids) for (const [id, amount] of Object.entries(bids)) placeBid(ctx, state, id, amount);
++      runBotBids(ctx, state, rng);
++      if (endBidding(ctx, state).done) break;
++    }
++    return { state, rng };
++  }
++
++  it('human winner pays their bid and receives every item; losers are refunded in full', () => {
++    const { state, rng } = newAuction('win', { humans: [human('a'), human('b')] });
++    state.seats.filter(s => s.kind === 'bot').forEach(s => { s.bid = 0; });
++    startRound(ctx, state);
++    placeBid(ctx, state, 'a', 900);
++    placeBid(ctx, state, 'b', 400);
++    state.phase = 'ended';
++    const result = resolveAuction(ctx, state, rng);
++
++    expect(result.outcome).toBe('winner');
++    expect(result.winner).toMatchObject({ seatId: 'a', kind: 'human', price: 900 });
++    expect(result.payment).toEqual({ seatId: 'a', amount: 900 });
++    expect(result.refunds).toEqual([{ seatId: 'b', amount: 400 }]);
++    expect(result.discarded).toBe(false);
++    expect(result.award.reduce((s, x) => s + x.quantity, 0)).toBe(state.board.items.length);
++    expect(result.totalValue).toBe(result.items.reduce((s, it) => s + ctx.pool.byId.get(it.itemId).value, 0));
++    expect(state.status).toBe('settled');
++  });
++
++  it('a bot winner discards the items and refunds every human who bid', () => {
++    const { state, rng } = newAuction('botwin', { humans: [human('a')] });
++    startRound(ctx, state);
++    placeBid(ctx, state, 'a', 60);
++    state.seats.find(s => s.kind === 'bot').bid = 10 ** 6;
++    state.phase = 'ended';
++    const result = resolveAuction(ctx, state, rng);
++
++    expect(result.winner.kind).toBe('bot');
++    expect(result.payment).toBeNull();
++    expect(result.award).toEqual([]);
++    expect(result.discarded).toBe(true);
++    expect(result.refunds).toEqual([{ seatId: 'a', amount: 60 }]);
++  });
++
++  it('no valid bid means no winner and nothing moves', () => {
++    const { state, rng } = newAuction('nobody', { humans: [human('a')] });
++    startRound(ctx, state);
++    state.seats.forEach(s => { s.bid = 0; });
++    state.phase = 'ended';
++    const result = resolveAuction(ctx, state, rng);
++    expect(result).toMatchObject({ outcome: 'no_winner', winner: null, payment: null, refunds: [], award: [], discarded: true });
++  });
++
++  it('is idempotent: settling twice never rerolls Luck or changes anything', () => {
++    const { state, rng } = play('idem', { humans: [human('a', 3)], bids: { a: 700 } });
++    const first = structuredClone(resolveAuction(ctx, state, rng));
++    const second = resolveAuction(ctx, state, createRng('completely different'));
++    expect(second).toEqual(first);
++  });
++
++  it('always conserves money: refunds + payment equal the human bids', () => {
++    for (let i = 0; i < 30; i++) {
++      const { state, rng } = play(`money-${i}`, { humans: [human('a', 0), human('b', 2)], bids: { a: 150 + i * 10, b: 200 } });
++      const result = resolveAuction(ctx, state, rng);
++      const humanBids = state.seats.filter(s => s.kind === 'human').reduce((s, x) => s + x.bid, 0);
++      const settled = result.refunds.reduce((s, x) => s + x.amount, 0) + (result.payment?.amount ?? 0);
++      expect(settled).toBe(humanBids);
++    }
++  });
++});
++
++describe('value calibration', () => {
++  for (const tier of TIERS) {
++    it(`${tier}: public expected value stays within 3% of true board value`, () => {
++      const m = measureCalibration(ctx, tier, { n: 900, rng: createRng(`cal:${tier}`) });
++      expect(Math.abs(m.bias)).toBeLessThan(0.03);
++    });
++  }
++});
++
++describe('rng', () => {
++  it('is deterministic with a seed and works without one', () => {
++    const a = createRng('x');
++    const b = createRng('x');
++    expect([a.float(), a.int(100), a.normal()]).toEqual([b.float(), b.int(100), b.normal()]);
++    const c = createRng();
++    const v = c.float();
++    expect(v).toBeGreaterThanOrEqual(0);
++    expect(v).toBeLessThan(1);
++  });
++});
+-- 
+2.43.0
+

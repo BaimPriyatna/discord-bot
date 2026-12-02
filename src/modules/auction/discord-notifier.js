@@ -2,6 +2,7 @@ import { setMessageId } from './persistence.js';
 import { buildPayload } from './messages.js';
 
 const UNKNOWN_MESSAGE = 10008;
+const MISSING_PERMISSIONS = 50013;
 const TERMINAL = new Set(['settled', 'cancelled']);
 
 /**
@@ -34,7 +35,9 @@ export function createDiscordNotifier({ client, db, getRunner, boardRenderer = n
     const channel = await client.channels.fetch(view.channelId).catch(() => null);
     if (!channel || !channel.messages) return;
 
-    const payload = buildPayload(view, { boardImage: await renderImage(view) });
+    const boardImage = await renderImage(view);
+    const payload = buildPayload(view, { boardImage });
+    const textPayload = () => ({ ...buildPayload(view), attachments: [] });
 
     if (view.messageId) {
       try {
@@ -42,11 +45,22 @@ export function createDiscordNotifier({ client, db, getRunner, boardRenderer = n
         await channel.messages.edit(view.messageId, { ...payload, attachments: [] });
         return;
       } catch (err) {
+        if (boardImage && err?.code === MISSING_PERMISSIONS) {
+          // Missing Attach Files must not freeze the auction board at its lobby state.
+          await channel.messages.edit(view.messageId, textPayload());
+          return;
+        }
         if (err?.code !== UNKNOWN_MESSAGE) throw err;
       }
     }
 
-    const sent = await channel.send(payload);
+    let sent;
+    try {
+      sent = await channel.send(payload);
+    } catch (err) {
+      if (!boardImage || err?.code !== MISSING_PERMISSIONS) throw err;
+      sent = await channel.send(textPayload());
+    }
     setMessageId(db, id, sent.id);
   }
 
