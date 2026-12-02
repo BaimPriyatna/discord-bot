@@ -37,11 +37,11 @@ describe('/stash', () => {
     const i = interaction({ commandName: 'stash' });
     await stash.handleCommand(i, db);
     const payload = lastReply(i);
-    expect(payload.flags & MessageFlags.Ephemeral).toBeTruthy();
+    expect(payload.flags & MessageFlags.Ephemeral).toBeFalsy();
     expect(payload.flags & MessageFlags.IsComponentsV2).toBeTruthy();
     expect(allText(payload)).toContain('empty');
-    expect(find(payload, 'stash:cat:0:id')).toMatchObject({ label: '?' });
-    expect(find(payload, `stash:sellmenu:0:id`).disabled).toBe(true);
+    expect(find(payload, `stash:cat:0:id:${U}`)).toMatchObject({ label: '?' });
+    expect(find(payload, `stash:sellmenu:0:id:${U}`).disabled).toBe(true);
   });
 
   it('lists each stack as rarity badge, item icon, name, price and quantity — no id, no totals', () => {
@@ -94,7 +94,10 @@ describe('/stash', () => {
 
     const sort = interaction({ customId: 'stash:sort', values: ['quantity'] });
     await stash.handleComponent(sort, {}, db);
-    expect(find(sort.update.mock.calls[0][0], 'stash:sort').placeholder).toBe('Sort by Quantity');
+    // Sort without ownerId embedded → handler uses interaction.user.id → custom id gets ownerId suffix.
+    const sortCustomId = `stash:sort:${U}`;
+    const sortMenu = find(sort.update.mock.calls[0][0], sortCustomId);
+    expect(sortMenu.placeholder).toBe('Sort by Quantity');
   });
 
   it('Sell button offers only sellable stacks of the shown page', async () => {
@@ -115,27 +118,27 @@ describe('/stash', () => {
   });
 
   it('? swaps the stash for the catalog of every item in the bot, with paging and a Back button', async () => {
-    const open = interaction({ customId: 'stash:cat:2:value' });
+    const open = interaction({ customId: `stash:cat:2:value:${U}` });
     await stash.handleComponent(open, {}, db);
     const payload = open.update.mock.calls[0][0];
     expect(allText(payload)).toContain('192');
     expect(allText(payload)).toContain('Common Relic 1×1A'); // nothing owned, still listed
-    expect(find(payload, 'stash:page:2:value')).toMatchObject({ label: '← Back' });
-    expect(find(payload, 'stash:catpage:1:2:value')).toBeTruthy(); // paging keeps where Back returns to
+    expect(find(payload, `stash:page:2:value:${U}`)).toMatchObject({ label: '← Back' });
+    expect(find(payload, `stash:catpage:1:2:value:${U}`)).toBeTruthy();
 
-    const next = interaction({ customId: 'stash:catpage:3:2:value' });
+    const next = interaction({ customId: `stash:catpage:3:2:value:${U}` });
     await stash.handleComponent(next, {}, db);
-    expect(find(next.update.mock.calls[0][0], 'stash:catpage:2:2:value')).toBeTruthy();
-    expect(find(next.update.mock.calls[0][0], 'stash:page:2:value')).toBeTruthy();
+    expect(find(next.update.mock.calls[0][0], `stash:catpage:2:2:value:${U}`)).toBeTruthy();
+    expect(find(next.update.mock.calls[0][0], `stash:page:2:value:${U}`)).toBeTruthy();
 
     expect(flat(json(stash.buildCatalogPayload(999))).some(x => x.label === '10/10')).toBe(true);
   });
 
   it('Back returns from the catalog to the same stash page and sort', async () => {
     give([{ itemId: 'epic_2x2_a', quantity: 1 }]);
-    const back = interaction({ customId: 'stash:page:0:value' });
+    const back = interaction({ customId: `stash:page:0:value:${U}` });
     await stash.handleComponent(back, {}, db);
-    expect(find(back.update.mock.calls[0][0], 'stash:sort').placeholder).toBe('Sort by Value');
+    expect(find(back.update.mock.calls[0][0], `stash:sort:${U}`).placeholder).toBe('Sort by Value');
     expect(allText(back.update.mock.calls[0][0])).toContain('Stash');
   });
 

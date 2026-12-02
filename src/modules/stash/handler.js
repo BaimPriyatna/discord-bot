@@ -137,8 +137,10 @@ function itemLine(itemId, d, quantity) {
 }
 
 /** Pure: stash page, sorted. `owner` is shown in the title (a mention string). */
-export function buildStashPayload(rows, { page = 0, sort = 'id', owner = 'Your', size = pageSize } = {}) {
+export function buildStashPayload(rows, { page = 0, sort = 'id', owner = 'Your', ownerId = '', size = pageSize } = {}) {
   const key = sortKey(sort);
+  // Embed ownerId in nav custom IDs so only the owner can interact; omit if not set.
+  const ownerSuffix = ownerId ? `:${ownerId}` : '';
   const entries = rows.map(row => ({ row, d: describeItem(row.itemId) })).sort(SORTS[key].cmp);
   const { pages, current } = clampPage(page, entries.length, size);
   const slice = entries.slice(current * size, (current + 1) * size);
@@ -148,14 +150,14 @@ export function buildStashPayload(rows, { page = 0, sort = 'id', owner = 'Your',
     .addSectionComponents(
       new SectionBuilder()
         .addTextDisplayComponents(text(`## 🎒 ${owner}'s Stash`))
-        .setButtonAccessory(button(`stash:cat:${current}:${key}`, '?')),
+        .setButtonAccessory(button(`stash:cat:${current}:${key}${ownerSuffix}`, '?')),
       new SectionBuilder()
         .addTextDisplayComponents(text('Sell items for chips'))
-        .setButtonAccessory(button(`stash:sellmenu:${current}:${key}`, 'Sell', ButtonStyle.Success, !canSell)),
+        .setButtonAccessory(button(`stash:sellmenu:${current}:${key}${ownerSuffix}`, 'Sell', ButtonStyle.Success, !canSell)),
     )
     .addActionRowComponents(new ActionRowBuilder().addComponents(
       new StringSelectMenuBuilder()
-        .setCustomId('stash:sort')
+        .setCustomId(`stash:sort${ownerSuffix}`)
         .setPlaceholder(`Sort by ${SORTS[key].label}`)
         .addOptions(Object.entries(SORTS).map(([value, { label }]) => ({
           label: `Sort by ${label}`, value, default: value === key,
@@ -171,14 +173,15 @@ export function buildStashPayload(rows, { page = 0, sort = 'id', owner = 'Your',
   container
     .addTextDisplayComponents(text(slice.map(e => itemLine(e.row.itemId, e.d, e.row.quantity)).join('\n')))
     .addSeparatorComponents(new SeparatorBuilder())
-    .addActionRowComponents(pagerRow(current, pages, n => `stash:page:${n}:${key}`));
+    .addActionRowComponents(pagerRow(current, pages, n => `stash:page:${n}:${key}${ownerSuffix}`));
   return { components: [container], flags: flagsV2 };
 }
 
 /** Pure: every item definition the bot knows, cheapest first, paged. */
 /** `back` is the stash page/sort the ← Back button returns to. */
-export function buildCatalogPayload(page = 0, { page: backPage = 0, sort: backSort = 'id' } = {}, size = pageSize) {
+export function buildCatalogPayload(page = 0, { page: backPage = 0, sort: backSort = 'id', ownerId = '' } = {}, size = pageSize) {
   backSort = sortKey(backSort);
+  const ownerSuffix = ownerId ? `:${ownerId}` : '';
   const defs = [...getPool().definitions].sort((a, b) => a.value - b.value || a.id.localeCompare(b.id));
   const { pages, current } = clampPage(page, defs.length, size);
   const slice = defs.slice(current * size, (current + 1) * size);
@@ -188,9 +191,9 @@ export function buildCatalogPayload(page = 0, { page: backPage = 0, sort: backSo
     .addSeparatorComponents(new SeparatorBuilder())
     .addTextDisplayComponents(text(slice.map(d => itemLine(d.id, d)).join('\n')))
     .addSeparatorComponents(new SeparatorBuilder())
-    .addActionRowComponents(pagerRow(current, pages, n => `stash:catpage:${n}:${backPage}:${backSort}`))
+    .addActionRowComponents(pagerRow(current, pages, n => `stash:catpage:${n}:${backPage}:${backSort}${ownerSuffix}`))
     .addActionRowComponents(new ActionRowBuilder().addComponents(
-      button(`stash:page:${backPage}:${backSort}`, '← Back', ButtonStyle.Primary),
+      button(`stash:page:${backPage}:${backSort}${ownerSuffix}`, '← Back', ButtonStyle.Primary),
     ));
   return { components: [container], flags: flagsV2 };
 }
@@ -224,8 +227,11 @@ export async function handleCommand(interaction, db) {
   if (interaction.commandName !== 'stash') return;
   const user = accountOf(db, interaction);
   await interaction.reply({
-    ...buildStashPayload(getStash(db, user.id), { owner: `<@${interaction.user.id}>` }),
-    flags: flagsV2Ephemeral,
+    ...buildStashPayload(getStash(db, user.id), {
+      owner: `<@${interaction.user.id}>`,
+      ownerId: interaction.user.id,
+    }),
+    flags: flagsV2,
   });
 }
 
@@ -239,9 +245,32 @@ export async function handleComponent(interaction, client, db) {
   const customId = interaction.customId ?? '';
   if (!customId.startsWith('stash:')) return false;
 
+  const parts = customId.split(':');
+  const [, action] = parts;
+
+  // Navigation actions embed the owner's Discord user ID as the last segment (optional).
+  // If present and belongs to a different user, reject the interaction.
+  const navActions = new Set(['page', 'sort', 'cat', 'catpage', 'noop', 'sellmenu']);
+  let ownerId = interaction.user.id;
+
+  if (navActions.has(action)) {
+    const last = parts[parts.length - 1];
+    // Snowflakes are numeric strings 17-20 digits; treat as ownerId only if it looks like one.
+    if (/^\d{17,20}$/.test(last)) {
+      ownerId = last;
+      if (ownerId !== interaction.user.id) {
+        await interaction.reply({ content: 'This stash belongs to someone else.', ephemeral: true });
+        return true;
+      }
+    }
+  }
+
+  const owner = `<@${ownerId}>`;
   const user = accountOf(db, interaction);
-  const [, action, arg, arg2, arg3] = customId.split(':');
-  const owner = `<@${interaction.user.id}>`;
+  // For nav, resolve the owner's DB user (may differ from interacting user in future /stash @user).
+  const ownerDbUser = ownerId === interaction.user.id
+    ? user
+    : db.prepare('SELECT * FROM users WHERE guild_id = ? AND discord_user_id = ?').get(interaction.guildId, ownerId);
 
   if (action === 'noop') {
     await interaction.deferUpdate();
@@ -249,28 +278,46 @@ export async function handleComponent(interaction, client, db) {
   }
 
   if (action === 'page') {
-    await interaction.update(buildStashPayload(getStash(db, user.id), { page: Number(arg), sort: arg2, owner }));
+    const page = parts[2];
+    const sort = parts[3];
+    await interaction.update(buildStashPayload(
+      ownerDbUser ? getStash(db, ownerDbUser.id) : [],
+      { page: Number(page), sort, owner, ownerId },
+    ));
     return true;
   }
 
   if (action === 'sort') {
-    await interaction.update(buildStashPayload(getStash(db, user.id), { sort: interaction.values[0], owner }));
+    await interaction.update(buildStashPayload(
+      ownerDbUser ? getStash(db, ownerDbUser.id) : [],
+      { sort: interaction.values[0], owner, ownerId },
+    ));
     return true;
   }
 
   if (action === 'sellmenu') {
-    const menu = buildSellMenu(getStash(db, user.id), { page: Number(arg), sort: arg2 });
+    const page = parts[2];
+    const sort = parts[3];
+    const menu = buildSellMenu(
+      ownerDbUser ? getStash(db, ownerDbUser.id) : [],
+      { page: Number(page), sort },
+    );
     await interaction.reply({ ...(menu ?? { content: 'Nothing to sell on this page.' }), ephemeral: true });
     return true;
   }
 
   if (action === 'cat') {
-    await interaction.update(buildCatalogPayload(0, { page: Number(arg), sort: arg2 }));
+    const page = parts[2];
+    const sort = parts[3];
+    await interaction.update(buildCatalogPayload(0, { page: Number(page), sort, ownerId }));
     return true;
   }
 
   if (action === 'catpage') {
-    await interaction.update(buildCatalogPayload(Number(arg), { page: Number(arg2), sort: arg3 }));
+    const page = parts[2];
+    const backPage = parts[3];
+    const backSort = parts[4];
+    await interaction.update(buildCatalogPayload(Number(page), { page: Number(backPage), sort: backSort, ownerId }));
     return true;
   }
 
@@ -300,7 +347,7 @@ export async function handleComponent(interaction, client, db) {
   }
 
   if (action === 'sellmodal') {
-    const itemId = arg;
+    const itemId = parts[2];
     const d = describeItem(itemId);
     const row = getStashItem(db, user.id, itemId);
     const quantity = parseQuantity(interaction.fields.getTextInputValue('quantity'), row?.available ?? 0);
