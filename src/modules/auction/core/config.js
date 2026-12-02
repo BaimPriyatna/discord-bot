@@ -30,6 +30,9 @@ export const AUCTION_CONFIG = {
   tiers: {
     bronze: {
       valueBand: [300, 800],
+      // Empirical mean board total (see scripts/simulate-auction.js); the round-0 hidden-value
+      // prior uses this, not the band midpoint, because boards cluster near the low end.
+      valueAnchor: 600,
       valueCalibration: 0.912,
       openingBid: 50,
       minRaiseIncrement: 20,
@@ -39,6 +42,7 @@ export const AUCTION_CONFIG = {
     },
     silver: {
       valueBand: [800, 2400],
+      valueAnchor: 1400,
       valueCalibration: 0.98,
       openingBid: 150,
       minRaiseIncrement: 50,
@@ -47,6 +51,7 @@ export const AUCTION_CONFIG = {
     },
     gold: {
       valueBand: [2400, 8000],
+      valueAnchor: 3050,
       valueCalibration: 1,
       openingBid: 500,
       minRaiseIncrement: 150,

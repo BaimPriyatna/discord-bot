@@ -121,8 +121,8 @@ describe('/stash', () => {
     const open = interaction({ customId: `stash:cat:2:value:${U}` });
     await stash.handleComponent(open, {}, db);
     const payload = open.update.mock.calls[0][0];
-    expect(allText(payload)).toContain('192');
-    expect(allText(payload)).toContain('Common Relic 1×1A'); // nothing owned, still listed
+    expect(allText(payload)).toContain('31');
+    expect(allText(payload)).toContain('Rusty Compass'); // authored catalog, nothing owned yet
     expect(find(payload, `stash:page:2:value:${U}`)).toMatchObject({ label: '← Back' });
     expect(find(payload, `stash:catpage:1:2:value:${U}`)).toBeTruthy();
 
@@ -131,7 +131,7 @@ describe('/stash', () => {
     expect(find(next.update.mock.calls[0][0], `stash:catpage:2:2:value:${U}`)).toBeTruthy();
     expect(find(next.update.mock.calls[0][0], `stash:page:2:value:${U}`)).toBeTruthy();
 
-    expect(flat(json(stash.buildCatalogPayload(999))).some(x => x.label === '10/10')).toBe(true);
+    expect(flat(json(stash.buildCatalogPayload(999))).some(x => x.label === '2/2')).toBe(true);
   });
 
   it('Back returns from the catalog to the same stash page and sort', async () => {

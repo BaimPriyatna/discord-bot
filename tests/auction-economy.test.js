@@ -7,7 +7,7 @@ import {
 } from '../src/modules/auction/economy.js';
 import { createAuctionContext } from '../src/modules/auction/core/pool.js';
 import { createRng } from '../src/modules/auction/core/rng.js';
-import { createAuction, startRound, placeBid, resolveAuction } from '../src/modules/auction/core/engine.js';
+import { createAuction, startRound, placeBid, endBidding, resolveAuction } from '../src/modules/auction/core/engine.js';
 
 const ctx = createAuctionContext();
 const guildId = '100000000000000001';
@@ -38,7 +38,7 @@ describe('auction economy (ledger holds, settlement, stash award)', () => {
       ctx,
       rng,
     });
-    startRound(ctx, state);
+    startRound(ctx, state, rng);
     return { state, rng };
   }
 
@@ -59,11 +59,16 @@ describe('auction economy (ledger holds, settlement, stash award)', () => {
 
   describe('holds', () => {
     it('a raise holds only the difference and the ledger stays consistent', () => {
-      const { state } = startAuction('hold');
+      const { state, rng } = startAuction('hold');
+      // The engine allows one bid per seat per round; raises land in the next round.
       bid(state, A, 100);
       expect(balanceOf(A)).toBe(900);
+      endBidding(ctx, state);
+      startRound(ctx, state, rng);
       bid(state, A, 150);
       expect(balanceOf(A)).toBe(850);
+      endBidding(ctx, state, rng);
+      startRound(ctx, state, rng);
       bid(state, A, 200);
       expect(balanceOf(A)).toBe(800);
 
@@ -199,8 +204,10 @@ describe('auction economy (ledger holds, settlement, stash award)', () => {
 
   describe('cancel', () => {
     it('refunds every hold in full, marks it cancelled, and is idempotent', () => {
-      const { state } = startAuction('cancel');
+      const { state, rng } = startAuction('cancel');
       bid(state, A, 300);
+      endBidding(ctx, state);
+      startRound(ctx, state, rng);
       bid(state, A, 500);
       bid(state, B, 250);
       expect(balanceOf(A)).toBe(500);

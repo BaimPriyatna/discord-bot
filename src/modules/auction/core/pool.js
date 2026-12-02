@@ -124,7 +124,9 @@ export function createPoolStats(pool, config) {
   /** Corrects the pool mean for boards rejected by the value band / max-share rules. */
   const calibration = tier => config.tiers[tier].valueCalibration ?? 1;
   const bandMid = tier => {
-    const [min, max] = config.tiers[tier].valueBand;
+    const tierCfg = config.tiers[tier];
+    if (tierCfg.valueAnchor != null) return tierCfg.valueAnchor;
+    const [min, max] = tierCfg.valueBand;
     return (min + max) / 2;
   };
 
