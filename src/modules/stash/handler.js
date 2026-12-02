@@ -16,12 +16,69 @@ const { sellRate, pageSize } = AUCTION_CONFIG.stash;
 let pool = null;
 const getPool = () => (pool ??= createAuctionContext().pool);
 
-/** Item definition by id; the placeholder pool today, the authored item table later. */
+/**
+ * Hand-authored metadata for the 31 real items.
+ * Used as a fallback when an item ID is not found in the engine pool (placeholder).
+ * Footprints derived from image pixel dimensions (96 px per cell).
+ * Values follow RARITY_BASE_VALUE with a small per-item factor.
+ */
+const REAL_ITEMS = Object.freeze({
+  // 1×1
+  rusty_compass:    { name: 'Rusty Compass',    rarity: 'common',    value:  7, width: 1, height: 1 },
+  jade_potion:      { name: 'Jade Potion',      rarity: 'common',    value:  8, width: 1, height: 1 },
+  amber_lantern:    { name: 'Amber Lantern',    rarity: 'uncommon',  value: 16, width: 1, height: 1 },
+  violet_hourglass: { name: 'Violet Hourglass', rarity: 'uncommon',  value: 20, width: 1, height: 1 },
+  // 1×2
+  wooden_mug:       { name: 'Wooden Mug',       rarity: 'common',    value:  7, width: 1, height: 2 },
+  obsidian_chalice: { name: 'Obsidian Chalice', rarity: 'uncommon',  value: 18, width: 1, height: 2 },
+  sapphire_dagger:  { name: 'Sapphire Dagger',  rarity: 'rare',      value: 36, width: 1, height: 2 },
+  astral_scepter:   { name: 'Astral Scepter',   rarity: 'epic',      value: 81, width: 1, height: 2 },
+  // 2×1
+  leather_pouch:    { name: 'Leather Pouch',    rarity: 'common',    value:  8, width: 2, height: 1 },
+  silver_key:       { name: 'Silver Key',       rarity: 'uncommon',  value: 20, width: 2, height: 1 },
+  crystal_lance:    { name: 'Crystal Lance',    rarity: 'rare',      value: 44, width: 2, height: 1 },
+  // 1×3
+  emerald_staff:    { name: 'Emerald Staff',    rarity: 'rare',      value: 36, width: 1, height: 3 },
+  // 1×4
+  bamboo_flute:     { name: 'Bamboo Flute',     rarity: 'uncommon',  value: 20, width: 1, height: 4 },
+  // 3×1
+  iron_spyglass:    { name: 'Iron Spyglass',    rarity: 'uncommon',  value: 16, width: 3, height: 1 },
+  // 4×1
+  sunfire_greatsword: { name: 'Sunfire Greatsword', rarity: 'legendary', value: 180, width: 4, height: 1 },
+  // 2×2
+  tin_music_box:    { name: 'Tin Music Box',    rarity: 'common',    value:  7, width: 2, height: 2 },
+  arcane_grimoire:  { name: 'Arcane Grimoire',  rarity: 'rare',      value: 44, width: 2, height: 2 },
+  royal_astrolabe:  { name: 'Royal Astrolabe',  rarity: 'epic',      value: 81, width: 2, height: 2 },
+  // 2×3
+  woven_satchel:    { name: 'Woven Satchel',    rarity: 'uncommon',  value: 20, width: 2, height: 3 },
+  // 3×2
+  iron_toolbox:     { name: 'Iron Toolbox',     rarity: 'uncommon',  value: 18, width: 3, height: 2 },
+  frost_chest:      { name: 'Frost Chest',      rarity: 'rare',      value: 44, width: 3, height: 2 },
+  phoenix_feather_fan: { name: 'Phoenix Feather Fan', rarity: 'epic', value: 99, width: 3, height: 2 },
+  // 2×4
+  crimson_halberd:  { name: 'Crimson Halberd',  rarity: 'rare',      value: 36, width: 2, height: 4 },
+  // 4×2
+  oak_merchant_crate: { name: 'Oak Merchant Crate', rarity: 'rare',  value: 36, width: 4, height: 2 },
+  dwarven_warhorn:  { name: 'Dwarven Warhorn',  rarity: 'epic',      value: 90, width: 4, height: 2 },
+  // 3×3
+  stone_sundial:    { name: 'Stone Sundial',    rarity: 'rare',      value: 44, width: 3, height: 3 },
+  imperial_aegis:   { name: 'Imperial Aegis',   rarity: 'epic',      value: 81, width: 3, height: 3 },
+  crown_of_eternity: { name: 'Crown of Eternity', rarity: 'legendary', value: 220, width: 3, height: 3 },
+  // 3×4
+  glacial_mirror:   { name: 'Glacial Mirror',   rarity: 'legendary', value: 180, width: 3, height: 4 },
+  // 4×3
+  gilded_harp:      { name: 'Gilded Harp',      rarity: 'legendary', value: 220, width: 4, height: 3 },
+  // 4×4
+  celestial_orrery: { name: 'Celestial Orrery', rarity: 'mythic',    value: 450, width: 4, height: 4 },
+});
+
+/** Item definition by id: check real items first, then the engine pool, then fallback. */
 function describeItem(itemId) {
+  if (REAL_ITEMS[itemId]) return REAL_ITEMS[itemId];
   const def = getPool().byId.get(itemId);
   return def
     ? { name: def.name, rarity: def.rarity, value: def.value, width: def.width, height: def.height }
-    : { name: itemId, rarity: 'unknown', value: 0, width: 0, height: 0 };
+    : { name: itemId, rarity: 'common', value: 0, width: 1, height: 1 };
 }
 
 export const commands = [
