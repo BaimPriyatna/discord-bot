@@ -1,9 +1,10 @@
 import {
-  SlashCommandBuilder, EmbedBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle,
-  StringSelectMenuBuilder, ModalBuilder, TextInputBuilder, TextInputStyle,
+  SlashCommandBuilder, ActionRowBuilder, ButtonBuilder, ButtonStyle, StringSelectMenuBuilder,
+  ModalBuilder, TextInputBuilder, TextInputStyle, ContainerBuilder, SectionBuilder,
+  TextDisplayBuilder, SeparatorBuilder, MessageFlags,
 } from 'discord.js';
 import { AUCTION_CONFIG } from '../auction/core/config.js';
-import { createAuctionContext } from '../auction/core/pool.js';
+import { createAuctionContext, RARITIES } from '../auction/core/pool.js';
 import { getOrCreateUser } from '../../shared/transactions.js';
 import { parseWholeNumber } from '../../shared/numbers.js';
 import { getStash, getStashItem, sellFromStash } from './database.js';
@@ -12,13 +13,14 @@ const num = n => Number(n).toLocaleString('en-US');
 const { sellRate, pageSize } = AUCTION_CONFIG.stash;
 
 let pool = null;
+const getPool = () => (pool ??= createAuctionContext().pool);
+
 /** Item definition by id; the placeholder pool today, the authored item table later. */
 function describeItem(itemId) {
-  pool ??= createAuctionContext().pool;
-  const def = pool.byId.get(itemId);
+  const def = getPool().byId.get(itemId);
   return def
-    ? { name: def.name, rarity: def.rarity, value: def.value }
-    : { name: itemId, rarity: 'unknown', value: 0 };
+    ? { name: def.name, rarity: def.rarity, value: def.value, width: def.width, height: def.height }
+    : { name: itemId, rarity: 'unknown', value: 0, width: 0, height: 0 };
 }
 
 export const commands = [
@@ -27,53 +29,126 @@ export const commands = [
     .setDescription('View your item stash and sell items for chips'),
 ].map(c => c.toJSON());
 
-/** Pure: embed and controls for one page of a stash. */
-export function buildStashPayload(rows, page = 0, size = pageSize) {
-  const pages = Math.max(1, Math.ceil(rows.length / size));
-  const current = Math.min(Math.max(0, page), pages - 1);
-  const slice = rows.slice(current * size, (current + 1) * size);
+const BADGE = { common: '⬜', uncommon: '🟩', rare: '🟦', epic: '🟪', legendary: '🟧', mythic: '🟥', unknown: '⬛' };
+const rarityRank = r => RARITIES.indexOf(r);
 
-  const embed = new EmbedBuilder().setColor(0x3498db).setTitle('Your Stash');
-  if (rows.length === 0) {
-    embed.setDescription('Your stash is empty. Win an auction to fill it.');
-    return { embeds: [embed], components: [] };
+/** Sort options of the stash select menu. Each comparator gets two { row, d } entries. */
+export const SORTS = {
+  id: { label: 'Item ID', cmp: (a, b) => a.row.itemId.localeCompare(b.row.itemId) },
+  name: { label: 'Name', cmp: (a, b) => a.d.name.localeCompare(b.d.name) },
+  rarity: { label: 'Rarity', cmp: (a, b) => rarityRank(b.d.rarity) - rarityRank(a.d.rarity) },
+  value: { label: 'Value', cmp: (a, b) => b.d.value - a.d.value },
+  quantity: { label: 'Quantity', cmp: (a, b) => b.row.quantity - a.row.quantity },
+};
+const sortKey = key => (key in SORTS ? key : 'id');
+
+const flagsV2 = MessageFlags.IsComponentsV2;
+const flagsV2Ephemeral = MessageFlags.IsComponentsV2 | MessageFlags.Ephemeral;
+
+const text = content => new TextDisplayBuilder().setContent(content);
+const button = (id, label, style = ButtonStyle.Secondary, disabled = false) =>
+  new ButtonBuilder().setCustomId(id).setLabel(label).setStyle(style).setDisabled(disabled);
+
+function clampPage(page, count, size) {
+  const pages = Math.max(1, Math.ceil(count / size));
+  return { pages, current: Math.min(Math.max(0, Number(page) || 0), pages - 1) };
+}
+
+/** Pure: the ◀ 1/N ▶ row; `idOf(page)` builds the custom id of the target page. */
+function pagerRow(current, pages, idOf) {
+  return new ActionRowBuilder().addComponents(
+    button(idOf(current - 1), '◀', ButtonStyle.Secondary, current === 0),
+    button(`stash:noop:${idOf(current)}`, `${current + 1}/${pages}`, ButtonStyle.Secondary, true),
+    button(idOf(current + 1), '▶', ButtonStyle.Secondary, current >= pages - 1),
+  );
+}
+
+/** Pure: one line per stack — id, rarity badge, name, quantity, unit value. */
+function stashLine(r, d, idWidth) {
+  const locked = r.reserved > 0 ? ` 🔒${r.reserved}` : '';
+  return `\`${r.itemId.padEnd(idWidth)}\` ${BADGE[d.rarity] ?? BADGE.unknown} **${d.name}** ×${r.quantity}${locked} · \`${num(d.value)}\``;
+}
+
+/** Pure: stash page, sorted. `owner` is shown in the title (a mention string). */
+export function buildStashPayload(rows, { page = 0, sort = 'id', owner = 'Your', size = pageSize } = {}) {
+  const key = sortKey(sort);
+  const entries = rows.map(row => ({ row, d: describeItem(row.itemId) })).sort(SORTS[key].cmp);
+  const { pages, current } = clampPage(page, entries.length, size);
+  const slice = entries.slice(current * size, (current + 1) * size);
+  const totalValue = entries.reduce((s, e) => s + e.d.value * e.row.quantity, 0);
+  const canSell = slice.some(e => e.row.available > 0 && e.d.value > 0);
+
+  const container = new ContainerBuilder().setAccentColor(0x3498db)
+    .addSectionComponents(
+      new SectionBuilder()
+        .addTextDisplayComponents(text(`## 🎒 ${owner}'s Stash`))
+        .setButtonAccessory(button('stash:cat', '?')),
+      new SectionBuilder()
+        .addTextDisplayComponents(text(`**Total value:** \`${num(totalValue)}\` · sells for ${Math.round(sellRate * 100)}%`))
+        .setButtonAccessory(button(`stash:sellmenu:${current}:${key}`, 'Sell', ButtonStyle.Success, !canSell)),
+    )
+    .addActionRowComponents(new ActionRowBuilder().addComponents(
+      new StringSelectMenuBuilder()
+        .setCustomId('stash:sort')
+        .setPlaceholder(`Sort by ${SORTS[key].label}`)
+        .addOptions(Object.entries(SORTS).map(([value, { label }]) => ({
+          label: `Sort by ${label}`, value, default: value === key,
+        }))),
+    ))
+    .addSeparatorComponents(new SeparatorBuilder());
+
+  if (entries.length === 0) {
+    container.addTextDisplayComponents(text('Your stash is empty. Win an auction to fill it.'));
+    return { components: [container], flags: flagsV2 };
   }
 
-  const totalValue = rows.reduce((s, r) => s + describeItem(r.itemId).value * r.quantity, 0);
-  embed
-    .setDescription(slice.map(r => {
-      const d = describeItem(r.itemId);
-      const locked = r.reserved > 0 ? ` (${r.reserved} locked)` : '';
-      return `**${d.name}** ×${r.quantity}${locked} · ${d.rarity} · \`${num(d.value)}\` each`;
-    }).join('\n'))
-    .setFooter({ text: `Page ${current + 1}/${pages} · total value ${num(totalValue)} chips · sells for ${Math.round(sellRate * 100)}% of value` });
+  const idWidth = Math.max(...slice.map(e => e.row.itemId.length));
+  container
+    .addTextDisplayComponents(text(slice.map(e => stashLine(e.row, e.d, idWidth)).join('\n')))
+    .addSeparatorComponents(new SeparatorBuilder())
+    .addActionRowComponents(pagerRow(current, pages, n => `stash:page:${n}:${key}`));
+  return { components: [container], flags: flagsV2 };
+}
 
-  const components = [];
-  const sellable = slice.filter(r => r.available > 0 && describeItem(r.itemId).value > 0);
-  if (sellable.length > 0) {
-    components.push(new ActionRowBuilder().addComponents(
+/** Pure: every item definition the bot knows, cheapest first, paged. */
+export function buildCatalogPayload(page = 0, size = pageSize) {
+  const defs = [...getPool().definitions].sort((a, b) => a.value - b.value || a.id.localeCompare(b.id));
+  const { pages, current } = clampPage(page, defs.length, size);
+  const slice = defs.slice(current * size, (current + 1) * size);
+  const idWidth = Math.max(...slice.map(d => d.id.length));
+
+  const container = new ContainerBuilder().setAccentColor(0x9b59b6)
+    .addTextDisplayComponents(text(`## 📖 Item Catalog\n**${defs.length}** items exist in the bot`))
+    .addSeparatorComponents(new SeparatorBuilder())
+    .addTextDisplayComponents(text(slice.map(d =>
+      `\`${d.id.padEnd(idWidth)}\` ${BADGE[d.rarity]} **${d.name}** · ${d.width}×${d.height} · \`${num(d.value)}\``
+    ).join('\n')))
+    .addSeparatorComponents(new SeparatorBuilder())
+    .addActionRowComponents(pagerRow(current, pages, n => `stash:catpage:${n}`));
+  return { components: [container], flags: flagsV2 };
+}
+
+/** Pure: item picker of the Sell button — sellable stacks on the shown page, same order. */
+export function buildSellMenu(rows, { page = 0, sort = 'id', size = pageSize } = {}) {
+  const key = sortKey(sort);
+  const entries = rows.map(row => ({ row, d: describeItem(row.itemId) })).sort(SORTS[key].cmp);
+  const { current } = clampPage(page, entries.length, size);
+  const sellable = entries.slice(current * size, (current + 1) * size)
+    .filter(e => e.row.available > 0 && e.d.value > 0);
+  if (sellable.length === 0) return null;
+  return {
+    content: 'Which item do you want to sell?',
+    components: [new ActionRowBuilder().addComponents(
       new StringSelectMenuBuilder()
         .setCustomId('stash:select')
         .setPlaceholder('Pick an item to sell')
-        .addOptions(sellable.map(r => {
-          const d = describeItem(r.itemId);
-          return {
-            label: `${d.name} (×${r.available})`.slice(0, 100),
-            value: r.itemId,
-            description: `${d.rarity} · ${num(d.value)} each`.slice(0, 100),
-          };
-        }))
-    ));
-  }
-  if (pages > 1) {
-    components.push(new ActionRowBuilder().addComponents(
-      new ButtonBuilder().setCustomId(`stash:page:${current - 1}`).setLabel('Previous')
-        .setStyle(ButtonStyle.Secondary).setDisabled(current === 0),
-      new ButtonBuilder().setCustomId(`stash:page:${current + 1}`).setLabel('Next')
-        .setStyle(ButtonStyle.Secondary).setDisabled(current >= pages - 1),
-    ));
-  }
-  return { embeds: [embed], components };
+        .addOptions(sellable.map(({ row, d }) => ({
+          label: `${d.name} (×${row.available})`.slice(0, 100),
+          value: row.itemId,
+          description: `${d.rarity} · ${num(d.value)} each`.slice(0, 100),
+        }))),
+    )],
+  };
 }
 
 const accountOf = (db, interaction) => getOrCreateUser(db, interaction.guildId, interaction.user.id);
@@ -81,7 +156,10 @@ const accountOf = (db, interaction) => getOrCreateUser(db, interaction.guildId, 
 export async function handleCommand(interaction, db) {
   if (interaction.commandName !== 'stash') return;
   const user = accountOf(db, interaction);
-  await interaction.reply({ ...buildStashPayload(getStash(db, user.id)), ephemeral: true });
+  await interaction.reply({
+    ...buildStashPayload(getStash(db, user.id), { owner: `<@${interaction.user.id}>` }),
+    flags: flagsV2Ephemeral,
+  });
 }
 
 function parseQuantity(raw, available) {
@@ -95,10 +173,37 @@ export async function handleComponent(interaction, client, db) {
   if (!customId.startsWith('stash:')) return false;
 
   const user = accountOf(db, interaction);
-  const [, action, arg] = customId.split(':');
+  const [, action, arg, arg2] = customId.split(':');
+  const owner = `<@${interaction.user.id}>`;
+
+  if (action === 'noop') {
+    await interaction.deferUpdate();
+    return true;
+  }
 
   if (action === 'page') {
-    await interaction.update(buildStashPayload(getStash(db, user.id), Number(arg)));
+    await interaction.update(buildStashPayload(getStash(db, user.id), { page: Number(arg), sort: arg2, owner }));
+    return true;
+  }
+
+  if (action === 'sort') {
+    await interaction.update(buildStashPayload(getStash(db, user.id), { sort: interaction.values[0], owner }));
+    return true;
+  }
+
+  if (action === 'sellmenu') {
+    const menu = buildSellMenu(getStash(db, user.id), { page: Number(arg), sort: arg2 });
+    await interaction.reply({ ...(menu ?? { content: 'Nothing to sell on this page.' }), ephemeral: true });
+    return true;
+  }
+
+  if (action === 'cat') {
+    await interaction.reply({ ...buildCatalogPayload(0), flags: flagsV2Ephemeral });
+    return true;
+  }
+
+  if (action === 'catpage') {
+    await interaction.update(buildCatalogPayload(Number(arg)));
     return true;
   }
 
@@ -112,7 +217,7 @@ export async function handleComponent(interaction, client, db) {
     }
     await interaction.showModal(
       new ModalBuilder()
-        .setCustomId(`stash:sell:${itemId}`)
+        .setCustomId(`stash:sellmodal:${itemId}`)
         .setTitle(`Sell ${d.name}`.slice(0, 45))
         .addComponents(new ActionRowBuilder().addComponents(
           new TextInputBuilder()
@@ -127,7 +232,7 @@ export async function handleComponent(interaction, client, db) {
     return true;
   }
 
-  if (action === 'sell') {
+  if (action === 'sellmodal') {
     const itemId = arg;
     const d = describeItem(itemId);
     const row = getStashItem(db, user.id, itemId);
