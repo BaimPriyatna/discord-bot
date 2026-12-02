@@ -91,7 +91,7 @@ export function buildStashPayload(rows, { page = 0, sort = 'id', owner = 'Your',
     .addSectionComponents(
       new SectionBuilder()
         .addTextDisplayComponents(text(`## 🎒 ${owner}'s Stash`))
-        .setButtonAccessory(button('stash:cat', '?')),
+        .setButtonAccessory(button(`stash:cat:${current}:${key}`, '?')),
       new SectionBuilder()
         .addTextDisplayComponents(text('Sell items for chips'))
         .setButtonAccessory(button(`stash:sellmenu:${current}:${key}`, 'Sell', ButtonStyle.Success, !canSell)),
@@ -119,7 +119,9 @@ export function buildStashPayload(rows, { page = 0, sort = 'id', owner = 'Your',
 }
 
 /** Pure: every item definition the bot knows, cheapest first, paged. */
-export function buildCatalogPayload(page = 0, size = pageSize) {
+/** `back` is the stash page/sort the ← Back button returns to. */
+export function buildCatalogPayload(page = 0, { page: backPage = 0, sort: backSort = 'id' } = {}, size = pageSize) {
+  backSort = sortKey(backSort);
   const defs = [...getPool().definitions].sort((a, b) => a.value - b.value || a.id.localeCompare(b.id));
   const { pages, current } = clampPage(page, defs.length, size);
   const slice = defs.slice(current * size, (current + 1) * size);
@@ -129,7 +131,10 @@ export function buildCatalogPayload(page = 0, size = pageSize) {
     .addSeparatorComponents(new SeparatorBuilder())
     .addTextDisplayComponents(text(slice.map(d => itemLine(d.id, d)).join('\n')))
     .addSeparatorComponents(new SeparatorBuilder())
-    .addActionRowComponents(pagerRow(current, pages, n => `stash:catpage:${n}`));
+    .addActionRowComponents(pagerRow(current, pages, n => `stash:catpage:${n}:${backPage}:${backSort}`))
+    .addActionRowComponents(new ActionRowBuilder().addComponents(
+      button(`stash:page:${backPage}:${backSort}`, '← Back', ButtonStyle.Primary),
+    ));
   return { components: [container], flags: flagsV2 };
 }
 
@@ -178,7 +183,7 @@ export async function handleComponent(interaction, client, db) {
   if (!customId.startsWith('stash:')) return false;
 
   const user = accountOf(db, interaction);
-  const [, action, arg, arg2] = customId.split(':');
+  const [, action, arg, arg2, arg3] = customId.split(':');
   const owner = `<@${interaction.user.id}>`;
 
   if (action === 'noop') {
@@ -203,12 +208,12 @@ export async function handleComponent(interaction, client, db) {
   }
 
   if (action === 'cat') {
-    await interaction.reply({ ...buildCatalogPayload(0), flags: flagsV2Ephemeral });
+    await interaction.update(buildCatalogPayload(0, { page: Number(arg), sort: arg2 }));
     return true;
   }
 
   if (action === 'catpage') {
-    await interaction.update(buildCatalogPayload(Number(arg)));
+    await interaction.update(buildCatalogPayload(Number(arg), { page: Number(arg2), sort: arg3 }));
     return true;
   }
 
